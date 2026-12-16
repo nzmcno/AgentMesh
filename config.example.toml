@@ -50,14 +50,31 @@ protocol = "acp"
 bot_token_env = "AGY_BOT_TOKEN"
 can_write = false           # until its permission prompts are verified
 
-# OpenCode allows every tool unless told otherwise, so OPENCODE_PERMISSION is
-# what makes it ask. Do not remove it.
+# Needs OpenCode 2. It allows every tool unless told otherwise, so the settings
+# under `env` are what makes it ask. `team` does not start without them.
 [agents.opencode]
 command = "opencode"
 args = ["acp"]
 protocol = "acp"
 bot_token_env = "OPENCODE_BOT_TOKEN"
-env = { OPENCODE_PERMISSION = '{"*":"ask","read":"allow","grep":"allow","glob":"allow","list":"allow"}', OPENCODE_DISABLE_AUTOUPDATE = "1" }
+read_only_mode = "reader"
+write_mode = "build"
+
+[agents.opencode.env]
+OPENCODE_DISABLE_AUTOUPDATE = "1"
+# A project's own opencode.json and plugins could switch the questions off or
+# start programs. This also leaves out the project's AGENTS.md.
+OPENCODE_DISABLE_PROJECT_CONFIG = "1"
+OPENCODE_CONFIG_CONTENT = '''
+{
+  "permission": {
+    "*": "ask",
+    "read": { "*": "allow", "*.env": "ask", "*.env.*": "ask" },
+    "grep": "allow", "glob": "allow", "list": "allow"
+  },
+  "agent": { "reader": { "mode": "primary", "permission": { "edit": "deny" } } }
+}
+'''
 
 [projects.demo]
 path = "/srv/projects/demo"

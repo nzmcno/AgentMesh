@@ -2,7 +2,7 @@
 //!
 //! The wire format is JSON-RPC without the `jsonrpc` field, one object per
 //! line. Message shapes follow `codex app-server generate-json-schema` of
-//! codex-cli 0.174.0.
+//! codex-cli 0.174.0; what is used here is the same in 0.178.0.
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};

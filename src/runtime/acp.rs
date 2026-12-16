@@ -8,8 +8,10 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, Implementation, InitializeRequest, LoadSessionRequest,
     NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionModeState,
-    SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason, TextContent, ToolKind,
+    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason, TextContent, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, Error, ErrorCode, Lines};
@@ -39,7 +41,37 @@ pub struct Acp {
     driver: AbortOnDropHandle<()>,
     capabilities: AgentCapabilities,
     session: Option<SessionId>,
-    modes: Option<SessionModeState>,
+    modes: Modes,
+}
+
+/// The modes an agent offers for the open session.
+#[derive(Default)]
+struct Modes {
+    ids: Vec<String>,
+    /// The session option that selects one, if the agent offers them that way.
+    option: Option<SessionConfigId>,
+}
+
+impl Modes {
+    fn offered(modes: Option<SessionModeState>, options: Option<Vec<SessionConfigOption>>) -> Self {
+        if let Some(modes) = modes {
+            let ids = modes.available_modes.iter().map(|mode| mode.id.0.to_string()).collect();
+            return Self { ids, option: None };
+        }
+        let mut options = options.into_iter().flatten();
+        let Some(option) = options.find(|o| o.category == Some(SessionConfigOptionCategory::Mode)) else {
+            return Self::default();
+        };
+        let choices = match option.kind {
+            SessionConfigKind::Select(select) => match select.options {
+                SessionConfigSelectOptions::Ungrouped(choices) => choices,
+                SessionConfigSelectOptions::Grouped(groups) => groups.into_iter().flat_map(|g| g.options).collect(),
+                _ => vec![],
+            },
+            _ => vec![],
+        };
+        Self { ids: choices.iter().map(|c| c.value.0.to_string()).collect(), option: Some(option.id) }
+    }
 }
 
 /// State of the turn being run, as seen by [`Acp::drive`].
@@ -100,7 +132,7 @@ impl Connection for Acp {
             driver,
             capabilities: AgentCapabilities::default(),
             session: None,
-            modes: None,
+            modes: Modes::default(),
         };
         match this.initialize(cx, cancel).await {
             Ok(()) => Ok(this),
@@ -136,7 +168,12 @@ impl Connection for Acp {
         }
         match response.stop_reason {
             StopReason::EndTurn => Ok(running.reply.finish()),
-            StopReason::Cancelled => Err(TurnError::new(ErrorKind::Cancelled, "").sent()),
+            StopReason::Cancelled if turn.cancel.is_cancelled() => Err(TurnError::new(ErrorKind::Cancelled, "").sent()),
+            // OpenCode gives up the whole turn when one request is refused.
+            StopReason::Cancelled => {
+                Err(TurnError::new(ErrorKind::Agent, "it stopped by itself, probably because a request was refused")
+                    .sent())
+            }
             StopReason::Refusal => Err(TurnError::new(ErrorKind::Agent, "the model refused this request").sent()),
             // Cut off by a limit: what is there may still be useful.
             other => Ok(format!("{}\n\n[stopped early: {other:?}]", running.reply.finish())),
@@ -199,7 +236,7 @@ impl Acp {
             return Ok(false);
         }
         self.session = None;
-        self.modes = None;
+        self.modes = Modes::default();
 
         if let Some(id) = &turn.session
             && let Some(modes) = self.resume(cx, turn, id, deadline).await?
@@ -213,7 +250,7 @@ impl Acp {
         let request = self.cx.send_request(NewSessionRequest::new(cx.workspace.clone())).block_task();
         let reply = self.drive(request, deadline, &turn.cancel, None, None).await?;
         let native_id = reply.session_id.0.to_string();
-        self.modes = reply.modes;
+        self.modes = Modes::offered(reply.modes, reply.config_options);
         self.session = Some(reply.session_id);
         cx.emit(RuntimeEvent::Session { turn: turn.id, native_id, fresh: true }).await;
         Ok(true)
@@ -227,15 +264,17 @@ impl Acp {
         turn: &Turn,
         id: &str,
         deadline: Instant,
-    ) -> Result<Option<Option<SessionModeState>>, TurnError> {
+    ) -> Result<Option<Modes>, TurnError> {
         let (id, cwd) = (SessionId::new(id), cx.workspace.clone());
         let result = if self.capabilities.session_capabilities.resume.is_some() {
             let request = self.cx.send_request(ResumeSessionRequest::new(id, cwd)).block_task();
-            self.drive_raw(request, deadline, &turn.cancel, None, None).await?.map(|r| r.modes)
+            let reply = self.drive_raw(request, deadline, &turn.cancel, None, None).await?;
+            reply.map(|r| Modes::offered(r.modes, r.config_options))
         } else if self.capabilities.load_session {
             // Replays the history as updates, which `drive` discards here.
             let request = self.cx.send_request(LoadSessionRequest::new(id, cwd)).block_task();
-            self.drive_raw(request, deadline, &turn.cancel, None, None).await?.map(|r| r.modes)
+            let reply = self.drive_raw(request, deadline, &turn.cancel, None, None).await?;
+            reply.map(|r| Modes::offered(r.modes, r.config_options))
         } else {
             return Ok(None);
         };
@@ -250,26 +289,26 @@ impl Acp {
     }
 
     /// Put the session into the configured mode for this access level. Fails
-    /// closed: a mode the agent does not offer stops the turn.
+    /// closed: a mode the agent does not offer stops the turn. Done for every
+    /// turn, because an agent can leave a mode by itself.
     async fn select_mode(&mut self, cx: &Context, turn: &Turn, deadline: Instant) -> Result<(), TurnError> {
         let wanted = match turn.access {
             Access::ReadOnly => &cx.settings.read_only_mode,
             Access::Write => &cx.settings.write_mode,
         };
         let Some(wanted) = wanted else { return Ok(()) };
-        let offered =
-            self.modes.as_ref().is_some_and(|m| m.available_modes.iter().any(|mode| mode.id.0.as_ref() == wanted));
-        let Some((session, modes)) = self.session.clone().zip(self.modes.as_mut()).filter(|_| offered) else {
+        let Some(session) = self.session.clone().filter(|_| self.modes.ids.contains(wanted)) else {
             return Err(TurnError::new(ErrorKind::Unsupported, format!("the agent has no {wanted:?} mode")));
         };
-        if modes.current_mode_id.0.as_ref() == wanted {
-            return Ok(());
-        }
-        let request = SetSessionModeRequest::new(session, wanted.clone());
-        let request = self.cx.send_request(request).block_task();
-        self.drive(request, deadline, &turn.cancel, None, None).await?;
-        if let Some(modes) = self.modes.as_mut() {
-            modes.current_mode_id = wanted.clone().into();
+        if let Some(option) = self.modes.option.clone() {
+            let value = SessionConfigValueId::new(wanted.as_str());
+            let request = SetSessionConfigOptionRequest::new(session, option, value);
+            let request = self.cx.send_request(request).block_task();
+            self.drive(request, deadline, &turn.cancel, None, None).await?;
+        } else {
+            let request = SetSessionModeRequest::new(session, wanted.clone());
+            let request = self.cx.send_request(request).block_task();
+            self.drive(request, deadline, &turn.cancel, None, None).await?;
         }
         Ok(())
     }
@@ -351,11 +390,6 @@ impl Acp {
     async fn handle(&mut self, item: Incoming, running: Option<&mut Running<'_>>) {
         match item {
             Incoming::Update(update) => {
-                if let SessionUpdate::CurrentModeUpdate(update) = update.as_ref()
-                    && let Some(modes) = self.modes.as_mut()
-                {
-                    modes.current_mode_id = update.current_mode_id.clone();
-                }
                 if let Some(running) = running {
                     running.update(*update).await;
                 }

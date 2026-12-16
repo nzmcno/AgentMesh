@@ -1,0 +1,5 @@
+# `cargo update` skips releases younger than this: harmful ones are usually
+# found and withdrawn within days. To take an urgent fix at once:
+#   cargo update --config 'resolver.incompatible-publish-age="allow"' -p <crate>
+[registry]
+global-min-publish-age = "3 days"

@@ -25,8 +25,8 @@ copied from any repository.
 
 | Program | Version | Finding |
 |---|---|---|
-| `codex` | 0.174.0 | App Server handshake and account check work (*verified*, with an empty home directory, so without an account) |
-| `opencode` | 1.19.4 | ACP v1 handshake works, offers session resume (*verified* in the same way) |
+| `codex` | 0.174.0 | App Server handshake and account check work (*verified*, with an empty home directory, so without an account). 0.178.0 is current; the messages used here have the same format in its published schema |
+| `opencode` | 1.19.4 | ACP v1 handshake works, offers session resume (*verified* in the same way). Has to be updated to 2, see below |
 | `agy` | 1.4.8 | Has no `acp` subcommand. The changelog adds it in 1.5.0, so it has to be updated |
 | `claude` | 2.1.337 | The ACP bridge `claude-agent-acp` is a separate package and not installed. 0.118.0 is current, needs Node 22 |
 
@@ -49,7 +49,12 @@ ACP
   process exit, a deadline and cancellation.
 - `claude-agent-acp` starts a session in `auto` mode (*verified*). The config must name a mode for reading and one for
   writing, and a mode the agent does not offer stops the turn.
-- OpenCode allows every tool by default (*verified*). The config must set `OPENCODE_PERMISSION`.
+- OpenCode allows every tool by default (*verified*), and version 2 ignores `OPENCODE_PERMISSION`, which version 1 used
+  (*verified*: 2.5.1 then ran a command without asking). `OPENCODE_CONFIG_CONTENT` works in both, but a project's own
+  `opencode.json` wins over it, so `OPENCODE_DISABLE_PROJECT_CONFIG` must be set too. The program checks both.
+- OpenCode offers its modes as a session option instead of `modes` (*verified*). In version 2, refusing one request ends
+  the whole turn as `cancelled` (*verified*). The `reader` mode forbids edits beforehand, so a discussion is not lost
+  because of one.
 - Antigravity sends questions to the user as permission requests with ids starting with `interaction_`. Approving one
   would pick an answer, so they are cancelled.
 - "Allow always" options are never chosen. They would bypass the owner from then on.

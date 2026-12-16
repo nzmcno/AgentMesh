@@ -53,7 +53,7 @@ Only those you want. Run the sign-in as the user the service will run as.
 | Claude | `npm install -g @agentclientprotocol/claude-agent-acp@0.118.0` (Node 22 or newer) | `claude`, then `/login` |
 | Codex | [Codex CLI](https://github.com/openai/codex) | `codex login` |
 | AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5 or newer** | start `agy` once |
-| OpenCode | [OpenCode](https://opencode.ai/docs/) | `opencode auth login` |
+| OpenCode | [OpenCode](https://opencode.ai/docs/) **2 or newer**, `npm install -g @opencode/cli` (the old package `opencode-ai` stays at version 1) | `opencode auth login` |
 
 ### 4. Configure
 
@@ -125,11 +125,12 @@ API key, which is billed per use.
 
 Not verified, because it needs your accounts or hardware:
 
-- Real bots, real agents, all four together. Only the protocol handshake was tried, with Codex 0.174.0 and OpenCode
-  1.19.4 and without an account.
+- Real bots, real agents, all four together. Without an account, two things were tried: the protocol handshake of Codex
+  0.174.0, and whether OpenCode 2.5.1 asks before it acts, with an imitation of a model. For Codex 0.178.0, the newest,
+  only the published message formats were compared.
 - AGY and Claude at all. On the development machine `agy` is too old (1.4.8) and `claude-agent-acp` is not installed.
-- A real Raspberry Pi, the systemd unit, and a 24-hour run. On Linux only the automatic tests have run. The numbers in the [benchmark](docs/benchmark.md) are
-  from a Mac.
+- A real Raspberry Pi, the systemd unit, and a 24-hour run. On Linux only the automatic tests have run. The numbers in
+  the [benchmark](docs/benchmark.md) are from a Mac.
 
 Known limits:
 

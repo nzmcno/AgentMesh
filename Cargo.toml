@@ -2,7 +2,7 @@
 name = "agent-team"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 description = "Coordinator for a private Telegram group of coding agents"
 publish = false
 
@@ -18,7 +18,7 @@ agent-client-protocol = "=5.9.0"
 anyhow = "1.0.105"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -27,8 +27,8 @@ teloxide-core = { version = "0.13", default-features = false, features = ["rustl
 tokio = { version = "1.54", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 toml = "1.2"
-tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", default-features = false, features = ["ansi", "env-filter", "fmt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }
 uuid = { version = "1.29", features = ["v4"] }
 
 [dev-dependencies]

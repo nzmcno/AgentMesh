@@ -26,12 +26,14 @@ asking is stopped only by its own sandbox and by the operating system:
 |---|---|---|
 | Codex | Its own sandbox, set to `read-only` without network | Codex |
 | Claude | `plan` mode | The Claude agent itself |
-| OpenCode | `OPENCODE_PERMISSION`, set to ask | OpenCode itself |
+| OpenCode 2 | Its `reader` mode from the example config: no edits, and it asks before everything but reading | OpenCode itself |
 | AGY | Its own defaults, **not verified** | AGY. `can_write = false` until you have checked it |
 
 - **Agents can read what their user account can read**, including their own sign-in files. Use a separate account
   without other secrets, and only projects that may be sent to the providers. The systemd unit in the
   [runbook](runbook.md) hides other home directories and makes the system read-only.
+- **OpenCode 1 is not safe here.** It runs plugins from a project's `.opencode` folder even with
+  `OPENCODE_DISABLE_PROJECT_CONFIG` set. Version 2.5.1 did not, and did not start the project's MCP servers either.
 - **A worktree is not a sandbox.** It separates changes, nothing else.
 - **A program that starts its own session** (`setsid`) leaves the process group. systemd still ends it when the service
   stops, `/stop` does not.

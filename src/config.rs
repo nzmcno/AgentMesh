@@ -244,9 +244,9 @@ impl Config {
             }
             let binary = Path::new(&agent.command).file_name().and_then(|n| n.to_str());
             ensure!(
-                binary != Some("opencode") || agent.env.contains_key("OPENCODE_PERMISSION"),
-                "agent {name}: OpenCode allows every tool by default; set OPENCODE_PERMISSION in env \
-                 (see config.example.toml)"
+                binary != Some("opencode") || opencode_asks(&agent.env),
+                "agent {name}: OpenCode allows every tool by default; in its env, set the permission \"*\" to \"ask\" \
+                 in OPENCODE_CONFIG_CONTENT and set OPENCODE_DISABLE_PROJECT_CONFIG = \"1\" (see config.example.toml)"
             );
             ensure!(
                 binary != Some("claude-agent-acp") || (agent.read_only_mode.is_some() && agent.write_mode.is_some()),
@@ -291,6 +291,15 @@ impl Config {
             .map(|(name, _)| name.as_str())
             .unwrap_or_default()
     }
+}
+
+/// Whether OpenCode is told to ask before it uses a tool. `OPENCODE_PERMISSION`
+/// does not count, version 2 ignores it. A project's own configuration has to be
+/// off, because it would win over ours and can start programs.
+fn opencode_asks(env: &BTreeMap<String, String>) -> bool {
+    let config = env.get("OPENCODE_CONFIG_CONTENT").and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok());
+    let asks = config.is_some_and(|c| matches!(c["permission"]["*"].as_str(), Some("ask" | "deny")));
+    asks && env.get("OPENCODE_DISABLE_PROJECT_CONFIG").is_some_and(|v| v == "1" || v == "true")
 }
 
 impl Service {
@@ -387,6 +396,30 @@ mod tests {
             assert!(err.contains(want), "{extra}: {err}");
         }
         assert!(parse("", "-42").is_err(), "basic groups are refused");
+    }
+
+    #[test]
+    fn opencode_has_to_ask_first() {
+        let check = |env: &str| {
+            let agent = "command = \"/opt/opencode\"\nprotocol = \"acp\"\nbot_token_env = \"O\"";
+            parse(&format!("[agents.opencode]\n{agent}\n[agents.opencode.env]\n{env}"), CHAT)
+        };
+        let content = |permission: &str| format!("OPENCODE_CONFIG_CONTENT = '{{\"permission\":{permission}}}'\n");
+        let (asks, off) = (content(r#"{"*":"ask"}"#), "OPENCODE_DISABLE_PROJECT_CONFIG = \"1\"\n");
+        check(&format!("{asks}{off}")).unwrap();
+        for env in [
+            String::new(),
+            // What version 1 needed and version 2 ignores.
+            format!("OPENCODE_PERMISSION = '{{\"*\":\"ask\"}}'\n{off}"),
+            asks.clone(),
+            format!("{asks}OPENCODE_DISABLE_PROJECT_CONFIG = \"0\"\n"),
+            format!("{}{off}", content(r#"{"*":"allow"}"#)),
+            format!("{}{off}", content(r#"{"bash":"ask"}"#)),
+            format!("OPENCODE_CONFIG_CONTENT = 'not json'\n{off}"),
+        ] {
+            let error = check(&env).expect_err(&env).to_string();
+            assert!(error.contains("OpenCode allows every tool"), "{env}: {error}");
+        }
     }
 
     #[test]

@@ -326,6 +326,31 @@ fn incompatible_and_wrongly_billed_agents_are_refused() {
     assert!(team.prompts("codex").is_empty(), "a prompt was billed to an API key");
 }
 
+#[test]
+fn modes_can_also_be_offered_as_a_session_option() {
+    let team = Team::with(Setup { service: "", limits: "", poll_all: false }, |team| {
+        std::fs::write(team.dir.path().join("claude/options.json"), r#"{"mode_option": true}"#).unwrap();
+    });
+    for n in 1..=2 {
+        team.say("@claude hello");
+        // Selected for every turn: an agent may leave a mode by itself.
+        assert_eq!(team.event("claude", "mode", n).1, "plan");
+        team.event("claude", "turn_end", n);
+    }
+}
+
+#[test]
+fn a_refusal_that_ends_the_turn_is_explained() {
+    let team = Team::with(Setup { service: "", limits: "", poll_all: false }, |team| {
+        std::fs::write(team.dir.path().join("opencode/options.json"), r#"{"refusal_ends_turn": true}"#).unwrap();
+    });
+    team.rules("opencode", json!([{ "when": "edit", "do": [{ "ask": { "kind": "edit", "path": "README" } }] }]));
+    team.say("@opencode edit");
+    team.post("a request was refused");
+    team.say("@opencode hello");
+    team.post("ok");
+}
+
 // ---- restart ---------------------------------------------------------------------------------
 
 #[test]

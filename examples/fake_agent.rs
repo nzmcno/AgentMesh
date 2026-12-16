@@ -164,6 +164,11 @@ impl Agent {
                 "ask" => {
                     let answer = self.ask(session, value);
                     self.log("permission", json!(answer));
+                    // Like OpenCode 2, which then gives up the whole turn.
+                    if answer == "no" && self.options["refusal_ends_turn"] == json!(true) {
+                        self.state.lock().unwrap().cancelled = true;
+                        break;
+                    }
                     answer != "cancelled"
                 }
                 "fail" => {
@@ -276,12 +281,20 @@ impl Agent {
                 let kind = self.options["account"].as_str().unwrap_or("chatgpt");
                 Ok(json!({ "account": { "type": kind, "planType": "plus" }, "requiresOpenaiAuth": true }))
             }
-            "session/new" => Ok(json!({ "sessionId": self.new_session(), "modes": modes() })),
-            "session/resume" | "session/load" if self.resume(&params["sessionId"]) => Ok(json!({ "modes": modes() })),
+            "session/new" => {
+                let mut reply = self.modes();
+                reply["sessionId"] = json!(self.new_session());
+                Ok(reply)
+            }
+            "session/resume" | "session/load" if self.resume(&params["sessionId"]) => Ok(self.modes()),
             "session/resume" | "session/load" => Err(json!({ "code": -32002, "message": "Resource not found" })),
-            "session/set_mode" => {
+            "session/set_mode" if !self.mode_option() => {
                 self.log("mode", params["modeId"].clone());
                 Ok(json!({}))
+            }
+            "session/set_config_option" if self.mode_option() && params["configId"] == json!("mode-id") => {
+                self.log("mode", params["value"].clone());
+                Ok(self.modes())
             }
             "session/prompt" => {
                 self.state.lock().unwrap().prompt_id = id;
@@ -317,6 +330,27 @@ impl Agent {
         }
     }
 
+    fn mode_option(&self) -> bool {
+        self.options["mode_option"] == json!(true)
+    }
+
+    /// Like claude-agent-acp, a new session starts in the mode that asks least.
+    /// With `mode_option`, modes are offered the way OpenCode does it.
+    fn modes(&self) -> Value {
+        let ids = ["auto", "plan", "default"];
+        if self.mode_option() {
+            let choices = ids.map(|id| json!({ "value": id, "name": id }));
+            let select = |id: &str, category: &str, options: Value| {
+                json!({ "id": id, "name": id, "category": category, "type": "select",
+                        "currentValue": options[0]["value"], "options": options })
+            };
+            let models = json!([{ "value": "plan", "name": "a model with a confusing name" }]);
+            return json!({ "configOptions": [select("model", "model", models), select("mode-id", "mode", json!(choices))] });
+        }
+        let modes = ids.map(|id| json!({ "id": id, "name": id }));
+        json!({ "modes": { "currentModeId": "auto", "availableModes": modes } })
+    }
+
     fn begin(self: &Arc<Self>, session: String, prompt: String) {
         self.state.lock().unwrap().cancelled = false;
         let agent = self.clone();
@@ -328,12 +362,6 @@ impl Agent {
         self.state.lock().unwrap().cancelled = true;
         self.changed.notify_all();
     }
-}
-
-/// Like claude-agent-acp: a new session starts in the mode that asks least.
-fn modes() -> Value {
-    let mode = |id: &str| json!({ "id": id, "name": id });
-    json!({ "currentModeId": "auto", "availableModes": [mode("auto"), mode("plan"), mode("default")] })
 }
 
 fn main() {
