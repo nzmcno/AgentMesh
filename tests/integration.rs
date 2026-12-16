@@ -301,7 +301,7 @@ fn provider_errors_and_garbage_are_handled() {
     for agent in ["claude", "codex"] {
         team.rules(agent, json!([
             { "when": "limit", "do": [{ "fail": limit }] },
-            { "when": "noise", "do": [{ "garbage": "Loading plugins..." }, { "garbage": "{\"half\": " }, { "say": "clean" }] },
+            { "when": "noise", "do": [{ "garbage": "Loading plugins..." }, { "garbage": "{\"half\": " }, { "sleep": 200 }, { "say": "clean" }] },
         ]));
         team.say(&format!("@{agent} limit"));
         assert!(team.post(&format!("{agent} hit a usage limit")).text.contains("resets at 5pm"));
@@ -310,6 +310,7 @@ fn provider_errors_and_garbage_are_handled() {
     assert_eq!(team.post("clean").bot, "codex");
     team.say("@claude noise");
     wait("claude to survive the noise", || (team.posted("clean") == 2).then_some(()));
+    assert_eq!(team.events("claude", "complaint").len(), 2, "an agent is told about lines that are not JSON");
 }
 
 #[test]

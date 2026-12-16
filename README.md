@@ -16,8 +16,8 @@ claude:    Not safe yet: after a timeout a POST may be sent twice. I suggest an 
 You:       /implement @codex @claude add the idempotency key
 ```
 
-> **State of this version.** Everything below is tested with scripted agents and an imitation of Telegram on macOS. It
-> has **not** been used with real Telegram bots or signed-in agents yet. Start with the [live test](#5-check-and-start).
+> **State of this version.** Everything below is tested with scripted agents and an imitation of Telegram, on
+> macOS and Linux. It has **not** been used with real Telegram bots or signed-in agents yet. Start with the [live test](#5-check-and-start).
 
 ## Set up
 
@@ -128,7 +128,7 @@ Not verified, because it needs your accounts or hardware:
 - Real bots, real agents, all four together. Only the protocol handshake was tried, with Codex 0.174.0 and OpenCode
   1.19.4 and without an account.
 - AGY and Claude at all. On the development machine `agy` is too old (1.4.8) and `claude-agent-acp` is not installed.
-- Raspberry Pi and Linux, the systemd unit, and a 24-hour run. The numbers in the [benchmark](docs/benchmark.md) are
+- A real Raspberry Pi, the systemd unit, and a 24-hour run. On Linux only the automatic tests have run. The numbers in the [benchmark](docs/benchmark.md) are
   from a Mac.
 
 Known limits:

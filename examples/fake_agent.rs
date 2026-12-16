@@ -364,6 +364,8 @@ fn main() {
             Some("session/cancel") => agent.cancel(),
             Some("initialized") => {}
             Some(method) => agent.handle(method, message["id"].clone(), &message["params"]),
+            // The answer to a line nobody could read has no id.
+            None if message["id"].is_null() => agent.log("complaint", message["error"].clone()),
             None => {
                 let mut state = agent.state.lock().unwrap();
                 state.answers.insert(message["id"].as_u64().unwrap(), message);
