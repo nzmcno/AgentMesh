@@ -46,13 +46,14 @@ you, `chat.id` is the group. The address contains the token, so do not share it 
 
 ### 3. Install and sign in the agents
 
-Only those you want. Run the sign-in as the user the service will run as.
+Only those you want. Run the sign-in as the user the service will run as. [How sign-in works](#how-sign-in-works)
+explains what happens, and what to do on a machine without a browser.
 
 | Agent | Program | Sign in |
 |---|---|---|
-| Claude | `npm install -g @agentclientprotocol/claude-agent-acp@0.118.0` (Node 22 or newer) | `claude`, then `/login` |
+| Claude | `npm install -g @agentclientprotocol/claude-agent-acp@0.118.0` (Node 22 or newer) | `claude-agent-acp --cli auth login --claudeai` |
 | Codex | [Codex CLI](https://github.com/openai/codex) | `codex login` |
-| AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5 or newer** | start `agy` once |
+| AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5.28 or newer** | `agy login` |
 | OpenCode | [OpenCode](https://opencode.ai/docs/) **2 or newer**, `npm install -g @opencode/cli` (the old package `opencode-ai` stays at version 1) | `opencode auth login` |
 
 ### 4. Configure
@@ -95,6 +96,99 @@ source tokens.env && target/release/team serve
 
 For a Raspberry Pi or server that runs all the time, see the [runbook](docs/runbook.md). It also covers backup, updates
 and troubleshooting.
+
+## How sign-in works
+
+**AgentMesh has no login of its own.** You sign in once to each agent program, in a terminal, exactly as you would
+without AgentMesh. The program opens the provider's page in your browser (this is OAuth), and keeps and renews the
+result itself. AgentMesh only starts the program. It never sees your password or your sign-in tokens.
+
+### Once for each agent: you sign in
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant Program as Agent program, e.g. codex
+    participant Browser
+    participant Provider as Provider, e.g. OpenAI
+    You->>Program: codex login
+    Program->>Browser: open the provider's sign-in page
+    You->>Browser: sign in and agree
+    Browser->>Provider: password, second factor
+    Provider-->>Browser: one-time code
+    Browser-->>Program: the code
+    Program->>Provider: exchange the code
+    Provider-->>Program: sign-in tokens
+    Note over Program: saves the tokens in its own storage
+    Note over You,Provider: AgentMesh is not involved and does not even have to run
+```
+
+### Every message: AgentMesh uses the signed-in program
+
+```mermaid
+flowchart LR
+    TG["Telegram group"]
+    subgraph HOST["Your computer or Raspberry Pi"]
+        AM["AgentMesh"]
+        AP["Agent program<br/>claude, codex, agy, opencode"]
+        ST[("Sign-in tokens,<br/>kept by the program")]
+    end
+    PR["Provider<br/>Anthropic, OpenAI, Google, ..."]
+    TG <-->|"messages, with the bot tokens"| AM
+    AM <-->|"prompts and answers only"| AP
+    ST -.->|"read and renewed"| AP
+    AP <-->|"requests, with the sign-in tokens"| PR
+```
+
+### Who holds which secret
+
+| Secret | What it opens | Kept by | Does AgentMesh touch it? |
+|---|---|---|---|
+| Bot tokens from BotFather | Your Telegram bots | You, in `tokens.env` | Yes, to send and receive. It never stores them or gives them to an agent |
+| Sign-in tokens | Your Claude, ChatGPT, Google and other plans | Each agent program | No |
+| Your passwords | Your accounts | You, typed only on the provider's page | No |
+
+### How to sign in
+
+Do this **as the user the service runs as**, for example after `sudo -iu agent-team`. Another user's sign-in is not
+found.
+
+| Agent | With a browser | Without one, for example over SSH | Where the program keeps it |
+|---|---|---|---|
+| Claude | `claude-agent-acp --cli auth login --claudeai` | `claude-agent-acp --cli`, then `/login`. Open the address elsewhere and paste the code back | `~/.claude/.credentials.json`, on a Mac the Keychain |
+| Codex | `codex login` | `codex login --device-auth`. Allow this first in the security settings of ChatGPT | `~/.codex/auth.json` |
+| AGY | `agy login` (since 1.5.28) | `agy login --no-browser`, then paste the code back | The keyring of the system |
+| OpenCode | `opencode auth login` | The same. The steps depend on the provider you choose | `~/.local/share/opencode/opencode.db` |
+
+This comes from the programs' own documentation and source code (December 2026). Treat these places like passwords:
+whatever runs as this user can read the files, also an agent. See [security](docs/security.md).
+
+**If a sign-in is missing or has ended,** the bot of that agent cannot answer, and you read why in the group, for
+example: *codex needs you to sign in on the host*. Sign in again in the terminal and repeat your message. If the same
+text comes back, wait five minutes or restart the service, because a running agent process may remember the old state.
+You cannot sign in through Telegram, so no code or token ever has to appear in a chat.
+
+**Plan or API key?** Signing in as above uses your plan. Codex is refused if it is signed in with an API key, unless you
+set `allow_api_key = true`. For Claude, a key in `ANTHROPIC_API_KEY` would win over your plan, but AgentMesh does not
+pass this variable on, unless you name it in `env_pass`. With OpenCode it depends on the provider you chose. Whether a
+plan may be used this way is decided by the provider's terms, so check them.
+
+### Is this how OpenClaw does it?
+
+No. [OpenClaw](https://github.com/openclaw/openclaw) can do the OAuth sign-in itself, and then keeps the tokens.
+
+| | OpenClaw | AgentMesh |
+|---|---|---|
+| Who runs the sign-in | OpenClaw, with `openclaw models auth login`. For Claude it can also use the sign-in of Claude's own program | Always the agent program, for example `codex login` |
+| Who keeps the tokens | OpenClaw, in its SQLite database | The agent program |
+| Who renews them | OpenClaw, except for sign-ins it only borrows | The agent program |
+| Several accounts for one provider | Yes, as profiles | No, one for each agent program |
+| Good | One place for everything, also from a web page | AgentMesh has no sign-in tokens to lose, and needs no repair when a provider changes its sign-in |
+| Less good | One more program holds your tokens | You sign in to each program separately, in a terminal |
+
+There is one more reason. Some providers cancel the old token when a new one is given out, so two programs that share
+an account can sign each other out. [OpenClaw describes this problem](https://docs.openclaw.ai/concepts/oauth) and
+solves it by being the one place that holds the tokens. AgentMesh avoids it by never having any.
 
 ## Use
 
