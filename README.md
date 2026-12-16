@@ -97,6 +97,105 @@ source tokens.env && target/release/team serve
 For a Raspberry Pi or server that runs all the time, see the [runbook](docs/runbook.md). It also covers backup, updates
 and troubleshooting.
 
+## How the group works
+
+**You and the four agents share one group, but the agents do not read each other there.** AgentMesh reads only what you
+write, decides who gets it, and passes messages between the agents itself. The group shows you a copy of everything
+they say to each other.
+
+### Who is connected to whom
+
+```mermaid
+flowchart TB
+    subgraph GROUP["Telegram group: what you see"]
+        YOU(["You"])
+        BOTS["The bots of Claude, Codex, AGY and OpenCode"]
+    end
+    AM["AgentMesh<br/>decides who gets which message"]
+    CL["Claude"]
+    CO["Codex"]
+    AG["AGY"]
+    OC["OpenCode"]
+    YOU <-->|"chat"| BOTS
+    BOTS <-->|"in: what you write<br/>out: what the agents say"| AM
+    AM <--> CL
+    AM <--> CO
+    AM <--> AG
+    AM <--> OC
+```
+
+There is no line between two agents: everything goes through AgentMesh. One bot, the receiver, reads your messages for
+all four. Each agent answers through its own bot, so you always see who is speaking.
+
+### Example: one agent asks another
+
+```mermaid
+sequenceDiagram
+    actor You as You, in the group
+    participant AM as AgentMesh
+    participant Claude
+    participant Codex
+    participant Rest as AGY, OpenCode
+    You->>AM: @claude is the retry logic safe?
+    AM->>Claude: your question
+    Note over Rest: Not asked,<br/>so they do not run
+    Claude-->>AM: I am asking Codex. Question for codex
+    AM-->>You: Claude's bot shows both
+    AM->>Codex: Claude's question
+    Codex-->>AM: Yes, POST is repeated
+    AM-->>You: Codex's bot shows the answer
+    AM->>Claude: Codex's answer
+    Claude-->>AM: Not safe yet, because ...
+    AM-->>You: Claude's bot shows the result
+```
+
+An agent runs only when a message is for it. Who that is when you write without a name is listed under [Use](#use).
+Writing `@codex` in an answer is not enough for an agent to reach Codex: it has to add a small block of instructions,
+which AgentMesh checks. If an agent asks several others, it continues when all their answers are in.
+
+### What an agent reads when it is its turn
+
+| It gets | Details |
+|---|---|
+| The message for it | From you or another agent. AgentMesh adds who sent it |
+| What was said in the group since its last turn | The newest 12 messages at most, also from agents it did not talk to. Long ones are shortened |
+| Your original request | If the message for it is not from you |
+| What you added while the task was running | Marked as binding |
+| Notes about the project | The newest 10, see `/memory` |
+| Its own session | The agent program remembers its earlier turns until you write `/new` |
+| The project folder | It opens the files it needs by itself |
+
+It does not get other topics of the group, commands such as `/status`, or requests to approve a command.
+
+### Example: all four debate
+
+```mermaid
+flowchart TB
+    Q["You: /debate @all SQLite or files?"]
+    P1["Claude<br/>proposal"]
+    P2["Codex<br/>proposal"]
+    P3["AGY<br/>proposal"]
+    P4["OpenCode<br/>proposal"]
+    C["All four criticise all proposals<br/>and say which one they prefer"]
+    V["All four vote on the exact text<br/>of the preferred proposal"]
+    Y["Everyone approves:<br/>the decision stands"]
+    N["Anyone objects or abstains:<br/>you decide"]
+    Q --> P1 & P2 & P3 & P4
+    P1 & P2 & P3 & P4 --> C
+    C --> V
+    V --> Y
+    V --> N
+```
+
+The four write their proposals at the same time, without seeing the others'. After that they see all of them as A, B, C
+and D, without names, so that they judge the idea and not its author. You see everything in the group, with names. If
+no proposal has a majority, there is a second round of criticism. An objection can come with a better text. It is voted
+on once, if the task has enough turns left. `/decisions` shows the results.
+
+**They cannot go on forever.** A task ends after 16 turns or 30 minutes, a chain of messages after 8 steps, and the same
+message is not sent twice. The numbers are set under `[limits]`. `/stop` ends everything that runs in the topic where
+you write it.
+
 ## How sign-in works
 
 **AgentMesh has no login of its own.** You sign in once to each agent program, in a terminal, exactly as you would
