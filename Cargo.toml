@@ -1,0 +1,61 @@
+[package]
+name = "agent-team"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Coordinator for a private Telegram group of coding agents"
+publish = false
+
+[lib]
+name = "agent_team"
+
+[[bin]]
+name = "team"
+path = "src/main.rs"
+
+[dependencies]
+agent-client-protocol = "=5.9.0"
+anyhow = "1.0.105"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+teloxide-core = { version = "0.13", default-features = false, features = ["rustls"] }
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+toml = "1.2"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["ansi", "env-filter", "fmt"] }
+uuid = { version = "1.29", features = ["v4"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+tokio = { version = "1.54", features = ["net", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+await_holding_lock = "deny"
+# Lossy number conversions.
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+# New variants must not be swallowed.
+match_wildcard_for_single_variants = "warn"
+# An exception needs a reason, and goes away when it is no longer needed.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+wildcard_imports = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,66 @@
+# Copy to config.toml. This file must not contain secrets: bot tokens come from
+# the environment variables named below.
+
+[service]
+worker_threads = 2
+state_dir = "/var/lib/agent-team/state"
+max_active_turns = 4        # across all agents
+max_turns_per_agent = 2
+max_live_processes = 4      # idle agents are closed to stay under this
+idle_timeout_secs = 300
+turn_timeout_secs = 900
+approval_timeout_secs = 600
+timezone = "Europe/London"  # for /schedule
+retention_days = 90         # finished tasks and their messages; 0 keeps them
+
+[telegram]
+chat_id = -1001234567890    # a private supergroup
+owner_ids = [123456789]     # numeric user ids, never names
+receiver = "claude"         # turn privacy mode off for this bot in BotFather
+poll_all = false            # true: every bot polls, duplicates are dropped
+
+# Budget of one request, including everything agents start because of it.
+[limits]
+max_turns = 16
+max_minutes = 30
+max_generation = 8
+max_delegations = 6
+council_rounds = 3          # independent proposals + up to two critique rounds
+review_rounds = 2
+
+# npm install -g @agentclientprotocol/claude-agent-acp@<pinned version>
+[agents.claude]
+command = "claude-agent-acp"
+protocol = "acp"
+bot_token_env = "CLAUDE_BOT_TOKEN"
+read_only_mode = "plan"
+write_mode = "default"
+
+[agents.codex]
+command = "codex"
+args = ["app-server"]
+protocol = "codex_app_server"
+bot_token_env = "CODEX_BOT_TOKEN"
+
+# `agy acp` needs Antigravity CLI 1.5 or newer.
+[agents.agy]
+command = "agy"
+args = ["acp"]
+protocol = "acp"
+bot_token_env = "AGY_BOT_TOKEN"
+can_write = false           # until its permission prompts are verified
+
+# OpenCode allows every tool unless told otherwise, so OPENCODE_PERMISSION is
+# what makes it ask. Do not remove it.
+[agents.opencode]
+command = "opencode"
+args = ["acp"]
+protocol = "acp"
+bot_token_env = "OPENCODE_BOT_TOKEN"
+env = { OPENCODE_PERMISSION = '{"*":"ask","read":"allow","grep":"allow","glob":"allow","list":"allow"}', OPENCODE_DISABLE_AUTOUPDATE = "1" }
+
+[projects.demo]
+path = "/srv/projects/demo"
+writable = false            # true allows /implement, in a separate worktree
+mode = "auto"               # direct, parallel, auto or council
+# topic_id = 12

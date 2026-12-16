@@ -1,0 +1,167 @@
+# AgentMesh
+
+Claude, Codex, Antigravity (AGY) and OpenCode as four bots in one private Telegram group. You talk to one, several or
+all of them. They ask each other questions, discuss proposals, vote, and write and review code.
+
+One small Rust program coordinates them. It uses the agent programs you already have with their own sign-in. It needs
+no other AI service, no server port and no other database than one SQLite file.
+
+```text
+You:       @claude is the retry logic in the client safe?
+claude:    Codex wrote it, I am asking.
+claude:    → @codex
+           Can a request be sent twice after a timeout?
+codex:     Yes, POST is repeated in client.rs. It needs an idempotency key.
+claude:    Not safe yet: after a timeout a POST may be sent twice. I suggest an idempotency key.
+You:       /implement @codex @claude add the idempotency key
+```
+
+> **State of this version.** Everything below is tested with scripted agents and an imitation of Telegram on macOS. It
+> has **not** been used with real Telegram bots or signed-in agents yet. Start with the [live test](#5-check-and-start).
+
+## Set up
+
+### 1. Build
+
+Needs Git and [Rust](https://rustup.rs). The right Rust version is chosen automatically.
+
+```bash
+cargo build --release
+```
+
+### 2. Create the bots
+
+For each agent, in a chat with [@BotFather](https://t.me/BotFather):
+
+1. `/newbot`, choose a name, keep the token secret.
+2. For **one** bot, the receiver (`claude` in the example): `/setprivacy`, then *Disable*. It reads the group for
+   everyone.
+
+Create a private group, add the bots, and make the group a supergroup (switching on *Topics* does this). If you change
+the privacy of a bot later, remove it from the group and add it again.
+
+You need two numbers: your user id, and the group id, which starts with `-100`. Write a message in the group and open
+`https://api.telegram.org/bot<token>/getUpdates` with the receiver's token before you start the service: `from.id` is
+you, `chat.id` is the group. The address contains the token, so do not share it or its screenshot.
+
+### 3. Install and sign in the agents
+
+Only those you want. Run the sign-in as the user the service will run as.
+
+| Agent | Program | Sign in |
+|---|---|---|
+| Claude | `npm install -g @agentclientprotocol/claude-agent-acp@0.118.0` (Node 22 or newer) | `claude`, then `/login` |
+| Codex | [Codex CLI](https://github.com/openai/codex) | `codex login` |
+| AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5 or newer** | start `agy` once |
+| OpenCode | [OpenCode](https://opencode.ai/docs/) | `opencode auth login` |
+
+### 4. Configure
+
+```bash
+cp config.example.toml config.toml
+```
+
+Set `chat_id`, `owner_ids`, `state_dir` and your projects, and set `enabled = false` for agents you do not use. The
+tokens do not belong in this file. Put them in the environment, for example in `tokens.env`, which Git ignores:
+
+```bash
+export CLAUDE_BOT_TOKEN=...
+export CODEX_BOT_TOKEN=...
+export AGY_BOT_TOKEN=...
+export OPENCODE_BOT_TOKEN=...
+```
+
+An agent with `enabled = false` needs no bot and no token, unless it is the receiver.
+
+### 5. Check and start
+
+Checks the setup without sending a prompt or a message:
+
+```bash
+source tokens.env && target/release/team doctor
+```
+
+Tests the real agents once. This uses a few turns of your plans:
+
+```bash
+TEAM_LIVE_CONFIG=config.toml cargo test --test live -- --ignored --nocapture
+```
+
+Starts the service, Ctrl-C stops it:
+
+```bash
+source tokens.env && target/release/team serve
+```
+
+For a Raspberry Pi or server that runs all the time, see the [runbook](docs/runbook.md). It also covers backup, updates
+and troubleshooting.
+
+## Use
+
+| You write | What happens |
+|---|---|
+| `@codex …`, `@claude @agy …`, `@all …` | Those agents answer, at the same time |
+| a reply to an agent's message | That agent answers |
+| a message without a name | Goes to whom you spoke to last. While a task runs, it is added to it as an instruction |
+| `/debate [@agents] <question>` | Independent proposals, criticism, then a vote on an exact text |
+| `/implement @writer [@reviewer …] <task>` | One agent writes on a new branch, the others review, up to two rounds |
+| `/mode direct\|parallel\|auto\|council` | `auto` lets agents involve each other, `direct` and `parallel` do not, `council` debates every question |
+| `/status`, `/stop`, `/pause`, `/resume` | See and control what runs |
+| `/schedule add 0 8 * * 1-5 @codex …` | Repeats a task: minute, hour, day, month, weekday |
+| `/memory`, `/decisions`, `/project`, `/new` | Notes, votes, choose the project, start fresh sessions |
+
+Each topic of the group is a separate conversation with its own sessions and can have its own project.
+
+**What agents may do.** They can read the project. Writing is possible only with `/implement`, in a separate Git
+worktree, if the project has `writable = true`. For every command they want to run you get a message with two buttons.
+Nothing is merged or pushed. Read [security](docs/security.md) before you use a project that matters: the limits depend
+partly on the agent programs themselves.
+
+**What it costs.** One request may use 16 agent turns and 30 minutes, including everything agents start because of it.
+Change this under `[limits]`. Turns count against the limits of your plans. Codex is refused if it is signed in with an
+API key, which is billed per use.
+
+## Limits and open points
+
+Not verified, because it needs your accounts or hardware:
+
+- Real bots, real agents, all four together. Only the protocol handshake was tried, with Codex 0.174.0 and OpenCode
+  1.19.4 and without an account.
+- AGY and Claude at all. On the development machine `agy` is too old (1.4.8) and `claude-agent-acp` is not installed.
+- Raspberry Pi and Linux, the systemd unit, and a 24-hour run. The numbers in the [benchmark](docs/benchmark.md) are
+  from a Mac.
+
+Known limits:
+
+- After a crash, a running turn is reported but not repeated. Ask again.
+- A message may be missing in the group if the connection broke while sending. It is never sent twice, and `/status`
+  counts such cases.
+- Approvals are for one request. There is no "always allow".
+- Claude, AGY and OpenCode do not tell how they are billed. Only Codex can be checked.
+- Between chat turns, agents share recent messages, notes and decisions, not their whole sessions.
+
+Left out on purpose: files, pictures and voice, live updates of a message while an agent writes, text formatting,
+buttons other than approvals, MCP tools for agents, automatic merging, a web page, more than one group.
+
+## Develop
+
+```bash
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+The tests need no network and no accounts and take about 20 seconds. `tests/integration.rs` starts the real program
+against scripted agents (`examples/fake_agent.rs`) and an imitation of Telegram (`tests/support`).
+
+| File | Contains |
+|---|---|
+| `src/flow.rs` | Every decision: who gets a turn, budgets, debates, reviews. Start reading here |
+| `src/coordinator.rs` | The event loop: starts and stops turns, approvals |
+| `src/runtime/` | Agent processes and the two protocols |
+| `src/telegram.rs` | Receiving, the list of allowed users, sending |
+| `src/store.rs` | SQLite |
+
+Background: [architecture decision](docs/adr-001-rust-architecture.md), [research report](docs/research.md),
+[security](docs/security.md), [benchmark](docs/benchmark.md), [runbook](docs/runbook.md).
+
+The Rust guides in `.agents/skills/` are for coding agents that work on this repository. They come from other projects
+and keep their own licenses, see [SOURCES.md](.agents/skills/SOURCES.md).

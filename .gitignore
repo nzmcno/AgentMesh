@@ -1,0 +1,7 @@
+/target
+/references
+/state
+/.claude/settings.local.json
+/config.toml
+/*.env
+.env
