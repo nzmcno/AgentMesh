@@ -116,12 +116,14 @@ flowchart TB
     CO["Codex"]
     AG["AGY"]
     OC["OpenCode"]
+    PF["Project folder<br/>all four can read it"]
     YOU <-->|"chat"| BOTS
     BOTS <-->|"in: what you write<br/>out: what the agents say"| AM
     AM <--> CL
     AM <--> CO
     AM <--> AG
     AM <--> OC
+    CL & CO & AG & OC --- PF
 ```
 
 There is no line between two agents: everything goes through AgentMesh. One bot, the receiver, reads your messages for
