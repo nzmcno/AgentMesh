@@ -126,7 +126,7 @@ sequenceDiagram
 ### Every message: AgentMesh uses the signed-in program
 
 ```mermaid
-flowchart LR
+flowchart TB
     TG["Telegram group"]
     subgraph HOST["Your computer or Raspberry Pi"]
         AM["AgentMesh"]
