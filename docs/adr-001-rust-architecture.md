@@ -32,7 +32,8 @@ Accepted, 16 December 2026. The choice of Rust was given; this records how it is
   messages carry a generation count. Text repeated word for word is dropped.
 - **Votes belong to a text.** A changed proposal is a new version and starts a new vote. An approved decision changes
   nothing by itself; building it is a separate `/implement`.
-- **Writing happens in a Git worktree** on its own branch. Merging is left to the owner.
+- **Writing happens in a Git worktree** on its own branch. Merging is left to the owner. How several agents share a
+  piece of work is in [ADR 002](adr-002-rooms-and-shared-work.md).
 - **One database thread** handles every transaction in turn. That is enough for a chat with a few agents, see the
   measured delay in the [benchmark](benchmark.md), and would not be for many busy groups.
 

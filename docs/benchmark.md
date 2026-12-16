@@ -8,21 +8,21 @@ are not included.
 
 | Measure | Goal | Result |
 |---|---|---|
-| Memory when idle, no agents running | 40 MB, better 20 MB | 7.7 MB |
+| Memory when idle, no agents running | 40 MB, better 20 MB | 7.0 MB |
 | CPU when idle, over 5 minutes | below 1 % of one core | 0.1 % |
-| Start until ready (10 starts) | below 1 s | median 8 ms, worst 15 ms |
-| Program size | below 30 MB | 10.1 MB |
-| Message to first answer, four agents, 1,500 messages | 95 % below 100 ms | median 4 ms, 95 % within 6 ms |
-| Message until all four have answered | – | 95 % within 11 ms |
+| Start until ready (10 starts) | below 1 s | median 15 ms, worst 15 ms |
+| Program size | below 30 MB | 10.9 MB |
+| Message to first answer, four agents, 1,500 messages | 95 % below 100 ms | median 5 ms, 95 % within 9 ms |
+| Message until all four have answered | – | 95 % within 16 ms |
 | `/stop` until all four agents were told (20 times) | – | worst 1 ms |
-| CPU per agent turn | – | 2.1 ms |
+| CPU per agent turn | – | 2.8 ms |
 | Database growth per turn, short messages | – | 1.9 KB |
 
 Memory over 6,000 turns, with four agent processes open:
 
 | Turns | 0 | 600 | 1,200 | 1,800 | 3,000 | 4,200 | 6,000 |
 |---|---|---|---|---|---|---|---|
-| MB | 7.7 | 11.1 | 12.0 | 12.6 | 12.6 | 12.6 | 12.6 |
+| MB | 7.0 | 10.8 | 11.7 | 12.3 | 12.3 | 12.3 | 12.3 |
 
 It levels off, so there is no sign of a leak in this run. The run took seconds, not a day: the 24-hour test from the
 plan is **still to be done**. `MEASURE_IDLE_SECS` and `MEASURE_ROUNDS` make the same measurement longer.

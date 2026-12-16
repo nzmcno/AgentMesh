@@ -35,7 +35,7 @@ fn percentile(values: &mut [u64], p: usize) -> u64 {
 #[test]
 #[ignore = "takes minutes"]
 fn resources() {
-    let mut team = Team::with(Setup { service: "idle_timeout_secs = 2", limits: "", poll_all: false }, |_| {});
+    let mut team = Team::with(Setup { service: "idle_timeout_secs = 2", ..Setup::default() }, |_| {});
     let binary = std::fs::metadata(env!("CARGO_BIN_EXE_team")).unwrap().len();
     println!("binary: {:.1} MB", binary as f64 / 1e6);
     team.stop();

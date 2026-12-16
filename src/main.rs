@@ -1,24 +1,31 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use agent_team::config::Config;
+use agent_team::config::{Config, Place};
 use agent_team::coordinator::{Coordinator, StopSwitch, prepare_state_dir};
 use agent_team::flow::Env;
-use agent_team::redact::redact;
-use agent_team::store::Store;
+use agent_team::model::Room;
+use agent_team::redact::{redact, register};
+use agent_team::scheduler::show;
+use agent_team::store::{self, Store};
 use agent_team::{doctor, telegram};
 
 const USAGE: &str = "\
 usage: team <command> [--config <file>]      (default: config.toml)
 
   serve              run the coordinator
+  say [--topic <id>] <text>
+                     the same as writing <text> in the group, commands included
+  watch              follow all rooms in this terminal
   doctor [--account] check the setup; sends no prompt and no message
   backup <file>      consistent copy of the database, also while serving
   version";
@@ -62,6 +69,19 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        ["say", "--topic", topic, ref text @ ..] if !text.is_empty() => {
+            let topic = topic.parse().context("--topic needs the number of a topic")?;
+            let cfg = Config::load(&config)?;
+            runtime(1)?.block_on(say(&cfg, Some(topic), text.join(" ")))?;
+        }
+        ["say", ref text @ ..] if !text.is_empty() => {
+            let cfg = Config::load(&config)?;
+            runtime(1)?.block_on(say(&cfg, None, text.join(" ")))?;
+        }
+        ["watch"] => {
+            let cfg = Config::load(&config)?;
+            runtime(1)?.block_on(watch(&cfg))?;
+        }
         ["backup", target] => {
             let cfg = Config::load(&config)?;
             runtime(1)?.block_on(backup(&cfg, Path::new(target)))?;
@@ -95,14 +115,16 @@ async fn serve(cfg: Config) -> Result<()> {
 
     let shutdown = CancellationToken::new();
     let stop = StopSwitch::default();
-    let wake = Arc::new(Notify::new());
+    let (wake, woken) = watch::channel(());
     let (control, control_events) = mpsc::channel(cfg.service.queue_capacity);
     let (direct, direct_calls) = mpsc::channel(64);
 
-    let coordinator = Coordinator::new(env, store.clone(), stop.clone(), wake.clone(), direct);
+    let coordinator = Coordinator::new(env, store.clone(), stop.clone(), wake, direct);
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
     tasks.spawn(coordinator.run(control_events, shutdown.clone()));
-    tasks.spawn(telegram::send_outbox(bots.clone(), store.clone(), wake, shutdown.clone()));
+    for (room, place) in [(Room::Main, None), (Room::Inner, cfg.telegram.inner)] {
+        tasks.spawn(telegram::send_outbox(bots.clone(), store.clone(), room, place, woken.clone(), shutdown.clone()));
+    }
     let polled: Vec<String> = match cfg.telegram.poll_all {
         true => bots.names().cloned().collect(),
         false => vec![cfg.telegram.receiver.clone()],
@@ -147,15 +169,59 @@ async fn serve(cfg: Config) -> Result<()> {
     result
 }
 
+/// The database of a service that has run before.
+fn existing_store(cfg: &Config) -> Result<Store> {
+    let path = cfg.service.state_dir.join("team.db");
+    if !path.exists() {
+        bail!("there is no database at {}; start the service once", path.display());
+    }
+    Store::open(&path)
+}
+
+/// Leave a message of the owner for the service, and wait until it is taken.
+async fn say(cfg: &Config, topic_id: Option<i32>, text: String) -> Result<()> {
+    let place = Place { chat_id: cfg.telegram.chat_id, topic_id };
+    ensure!(!cfg.telegram.is_display(place), "nobody reads what is written in this topic");
+    let store = existing_store(cfg)?;
+    let id = store.tx(move |c| store::add_to_inbox(c, topic_id, &text)).await?;
+    for _ in 0..50 {
+        sleep(Duration::from_millis(100)).await;
+        if !store.tx(move |c| store::in_inbox(c, id)).await? {
+            println!("sent");
+            return Ok(());
+        }
+    }
+    println!("saved; the service is not running, or busy, and takes it as soon as it can");
+    Ok(())
+}
+
+/// Print the newest messages of all rooms, and then each new one.
+async fn watch(cfg: &Config) -> Result<()> {
+    for token in cfg.agents.values().filter_map(|a| std::env::var(&a.bot_token_env).ok()) {
+        register(token.trim());
+    }
+    let store = existing_store(cfg)?;
+    let tz = cfg.service.time_zone()?;
+    let mut last = store.tx(|c| store::posts_before_last(c, 20)).await?;
+    loop {
+        for post in store.tx(move |c| store::posts_after(c, last)).await? {
+            last = post.delivery_id;
+            // Text from agents must not be able to control the terminal.
+            let text: String = redact(&telegram::render(&post))
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            println!("── {} · {} · {}\n{text}\n", show(post.created_ms, &tz), post.room, post.sender);
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn backup(cfg: &Config, target: &Path) -> Result<()> {
     if target.exists() {
         bail!("{} already exists", target.display());
     }
-    let source = cfg.service.state_dir.join("team.db");
-    if !source.exists() {
-        bail!("there is no database at {}", source.display());
-    }
-    Store::open(&source)?.backup_to(target.to_owned()).await?;
+    existing_store(cfg)?.backup_to(target.to_owned()).await?;
     println!("wrote {}", target.display());
     Ok(())
 }

@@ -2,7 +2,7 @@
 //!
 //! One process owns everything: Telegram I/O, routing, budgets, decisions and
 //! the agent subprocesses. SQLite is the only durable state. See
-//! `docs/adr-001-rust-architecture.md`.
+//! `docs/adr-001-rust-architecture.md` and `docs/adr-002-rooms-and-shared-work.md`.
 
 // Nothing an agent or Telegram sends may end the program.
 #![cfg_attr(
@@ -30,4 +30,5 @@ pub mod runtime;
 pub mod scheduler;
 pub mod store;
 pub mod telegram;
+pub mod work;
 pub mod workspace;

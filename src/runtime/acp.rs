@@ -156,7 +156,7 @@ impl Connection for Acp {
         let mut running = Running { cx, turn, reply: ReplyText::default(), over: CancellationToken::new() };
         let _settle = running.over.clone().drop_guard();
         let request = self.cx.send_request(prompt).block_task();
-        let deadline = Instant::now() + cx.turn_timeout;
+        let deadline = Instant::now() + cx.turn_timeout(turn.access);
         let response = self
             .drive(request, deadline, &turn.cancel, Some(&mut running), Some(session))
             .await

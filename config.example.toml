@@ -9,6 +9,7 @@ max_turns_per_agent = 2
 max_live_processes = 4      # idle agents are closed to stay under this
 idle_timeout_secs = 300
 turn_timeout_secs = 900
+write_timeout_secs = 3600   # for turns that change files, with builds and tests
 approval_timeout_secs = 600
 timezone = "Europe/London"  # for /schedule
 retention_days = 90         # finished tasks and their messages; 0 keeps them
@@ -19,6 +20,18 @@ owner_ids = [123456789]     # numeric user ids, never names
 receiver = "claude"         # turn privacy mode off for this bot in BotFather
 poll_all = false            # true: every bot polls, duplicates are dropped
 
+# Optional rooms that only show things. A topic of the group above, or a group or
+# channel of its own with all bots in it.
+# [telegram.inner]            # what the agents say to each other
+# chat_id = -1001234567890
+# topic_id = 12
+#
+# [telegram.reports]          # what happened, unless nothing did
+# chat_id = -1001234567890
+# topic_id = 13
+# schedule = "0 */4 * * *"    # minute, hour, day, month, weekday
+# agent = "claude"            # writes them, one turn each; without: a plain list
+
 # Budget of one request, including everything agents start because of it.
 [limits]
 max_turns = 16
@@ -27,6 +40,9 @@ max_generation = 8
 max_delegations = 6
 council_rounds = 3          # independent proposals + up to two critique rounds
 review_rounds = 2
+work_turns = 60             # budget of /work and /implement
+work_minutes = 240
+max_parts = 6               # of one /work
 
 # npm install -g @agentclientprotocol/claude-agent-acp@<pinned version>
 [agents.claude]
@@ -35,6 +51,7 @@ protocol = "acp"
 bot_token_env = "CLAUDE_BOT_TOKEN"
 read_only_mode = "plan"
 write_mode = "default"
+# about = "careful reviews"  # the others see this when they share out work
 
 [agents.codex]
 command = "codex"
@@ -78,6 +95,6 @@ OPENCODE_CONFIG_CONTENT = '''
 
 [projects.demo]
 path = "/srv/projects/demo"
-writable = false            # true allows /implement, in a separate worktree
+writable = false            # true allows /work and /implement, in worktrees
 mode = "auto"               # direct, parallel, auto or council
 # topic_id = 12

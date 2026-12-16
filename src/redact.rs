@@ -30,6 +30,28 @@ pub fn redact(text: &str) -> String {
     for prefix in PREFIXES {
         out = mask_after(&out, prefix);
     }
+    mask_bot_tokens(&out)
+}
+
+/// Telegram bot tokens, also those of bots we do not know: the number of the
+/// bot, a colon, and 35 characters.
+fn mask_bot_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(':') {
+        let (before, tail) = (&rest[..at], &rest[at + 1..]);
+        let id = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let key = tail.find(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c))).unwrap_or(tail.len());
+        if id >= 6 && key >= 30 {
+            out.push_str(&before[..at - id]);
+            out.push_str("[redacted]");
+            rest = &tail[key..];
+        } else {
+            out.push_str(&rest[..=at]);
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -73,14 +95,22 @@ mod tests {
         }
 
         #[test]
-        fn any_text_can_be_checked(text in "((sk-|ghp_|Bearer |AKIA)?\\PC{0,20}){0,6}") {
+        fn any_text_can_be_checked(text in "((sk-|ghp_|Bearer |AKIA|[0-9]{8}:[a-z]{28,36})?\\PC{0,20}){0,6}") {
             let once = redact(&text);
             proptest::prop_assert_eq!(redact(&once), once);
         }
     }
 
     #[test]
+    fn hides_tokens_of_unknown_bots() {
+        let token = format!("{}:{}", 123_456_789, "AbC-d_0".repeat(5));
+        assert_eq!(redact(&format!("T={token}, é:{token}")), "T=[redacted], é:[redacted]");
+    }
+
+    #[test]
     fn leaves_ordinary_text_alone() {
         assert_eq!(redact("a task-list and sk-short"), "a task-list and sk-short");
+        let times = "at 12:30:45, port 80800000:80, commit 12345678: fix";
+        assert_eq!(redact(times), times);
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Agent, Config, Protocol, resolve_command};
+use crate::config::{Agent, Config, Place, Protocol, resolve_command};
 use crate::coordinator::prepare_state_dir;
 use crate::model::clip;
 use crate::redact::redact;
@@ -27,8 +27,24 @@ pub async fn run(cfg: &Config, account: bool) -> Result<bool> {
         Err(e) => line(false, "state", format!("{e:#}")),
     }
     for (name, project) in &cfg.projects {
-        let access = if project.writable { "writable through /implement" } else { "read-only" };
+        let access = if project.writable { "writable through /work and /implement" } else { "read-only" };
         line(true, &format!("project {name}"), format!("{}, {access}", project.path.display()));
+    }
+    let place = |p: Place| match p.topic_id {
+        Some(topic) => format!("chat {}, topic {topic}", p.chat_id),
+        None => format!("chat {}", p.chat_id),
+    };
+    match cfg.telegram.inner {
+        Some(inner) => line(true, "inner room", format!("{}, every bot has to be in it", place(inner))),
+        None => line(true, "inner room", "none, the agents' talk is in the main chat".into()),
+    }
+    if let Some(reports) = &cfg.telegram.reports {
+        let writer = reports.agent.as_deref().unwrap_or("nobody, a plain list");
+        line(
+            true,
+            "reports room",
+            format!("{}, at {:?}, written by {writer}", place(reports.place()), reports.schedule),
+        );
     }
     for (name, agent) in &cfg.agents {
         if agent.enabled || *name == cfg.telegram.receiver {

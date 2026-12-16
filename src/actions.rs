@@ -51,9 +51,25 @@ pub enum Action {
         #[serde(default)]
         comments: String,
     },
+    PlanWork {
+        parts: Vec<PlannedPart>,
+    },
     Remember {
         note: String,
     },
+}
+
+/// One part of a plan, as the lead agent writes it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedPart {
+    pub id: String,
+    pub agent: String,
+    pub title: String,
+    pub task: String,
+    /// Parts that have to be finished first.
+    #[serde(default)]
+    pub after: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +161,11 @@ impl Action {
             Action::Remember { note } => note.trim().len(),
             Action::Vote { rationale, .. } => rationale.len().max(1),
             Action::Review { comments, .. } => comments.len().max(1),
+            Action::PlanWork { parts } => {
+                let blank = parts.iter().any(|p| p.title.trim().is_empty() || p.task.trim().is_empty());
+                let longest = parts.iter().map(|p| p.task.len().max(p.title.len())).max();
+                longest.filter(|_| !blank).unwrap_or(0)
+            }
         }
     }
 }

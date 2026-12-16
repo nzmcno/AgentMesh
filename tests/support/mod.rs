@@ -12,6 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CHAT: i64 = -1001234567890;
+pub const INNER: i64 = -1001234567891;
+pub const REPORTS: i64 = -1001234567892;
 pub const OWNER: u64 = 7;
 pub const AGENTS: [&str; 4] = ["claude", "codex", "agy", "opencode"];
 
@@ -41,8 +43,10 @@ pub fn wait<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 #[derive(Debug, Clone)]
 pub struct Sent {
     pub bot: String,
+    pub chat: i64,
     pub id: i64,
     pub text: String,
+    pub silent: bool,
     pub topic: Option<i64>,
     /// Callback data of the buttons.
     pub buttons: Vec<String>,
@@ -177,11 +181,14 @@ impl Telegram {
                 let buttons = keys.iter().flat_map(|row| row.as_array().unwrap().clone());
                 let buttons = buttons.map(|b| b["callback_data"].as_str().unwrap().to_owned()).collect();
                 let topic = body["message_thread_id"].as_i64();
-                state.sent.push(Sent { bot: bot.into(), id, text: text.clone(), topic, buttons, at: now_ms() });
+                let chat = body["chat_id"].as_i64().unwrap();
+                let silent = body["disable_notification"] == true;
+                let sent = Sent { bot: bot.into(), chat, id, text: text.clone(), silent, topic, buttons, at: now_ms() };
+                state.sent.push(sent);
                 if matches!(failure, Some(Failure::DropReply)) {
                     return None;
                 }
-                ok(message(id, json!({ "id": 1, "is_bot": true, "first_name": bot }), CHAT, &text))
+                ok(message(id, json!({ "id": 1, "is_bot": true, "first_name": bot }), chat, &text))
             }
             "editmessagetext" => {
                 state.calls.push((bot.into(), method.into(), body.clone()));
@@ -254,17 +261,20 @@ pub struct Team {
     polled: Vec<&'static str>,
 }
 
+#[derive(Default)]
 pub struct Setup {
     /// Lines for the `[service]` table.
     pub service: &'static str,
     /// Lines for the `[limits]` table.
     pub limits: &'static str,
     pub poll_all: bool,
+    /// Separate chats for the agents' talk and for reports.
+    pub rooms: bool,
 }
 
 impl Team {
     pub fn start() -> Self {
-        Self::with(Setup { service: "", limits: "", poll_all: false }, |_| {})
+        Self::with(Setup::default(), |_| {})
     }
 
     pub fn with(setup: Setup, prepare: impl FnOnce(&Self)) -> Self {
@@ -293,6 +303,11 @@ impl Team {
              receiver = \"claude\"\npoll_all = {}\napi_url = \"{}\"\n[projects.demo]\npath = \"demo\"\nwritable = true\n",
             setup.service, setup.limits, setup.poll_all, this.telegram.url,
         );
+        if setup.rooms {
+            config.push_str(&format!(
+                "[telegram.inner]\nchat_id = {INNER}\n[telegram.reports]\nchat_id = {REPORTS}\nagent = \"agy\"\n"
+            ));
+        }
         for name in AGENTS {
             std::fs::create_dir(root.join(name)).unwrap();
             let (arg, protocol) = if name == "codex" { ("app-server", "codex_app_server") } else { ("acp", "acp") };

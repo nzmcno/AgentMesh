@@ -10,7 +10,7 @@ pub mod codex;
 pub mod process;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -150,12 +150,20 @@ pub struct Context {
     pub workspace: PathBuf,
     pub spec: process::Spec,
     pub start_timeout: Duration,
-    pub turn_timeout: Duration,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
     pub cancel_grace: Duration,
     pub events: mpsc::Sender<RuntimeEvent>,
 }
 
 impl Context {
+    fn turn_timeout(&self, access: Access) -> Duration {
+        match access {
+            Access::ReadOnly => self.read_timeout,
+            Access::Write => self.write_timeout,
+        }
+    }
+
     async fn emit(&self, event: RuntimeEvent) {
         // Only fails when the coordinator is gone, and then nobody cares.
         let _ = self.events.send(event).await;
@@ -296,10 +304,14 @@ impl Supervisor {
 
     /// Whether a turn could start now. May close an idle process to make room,
     /// in which case the answer is still no until that process is gone.
-    pub fn has_room(&mut self, key: &WorkerKey) -> bool {
+    ///
+    /// `helper` turns can take an hour, so they leave one place free for the
+    /// main agents, if there is more than one.
+    pub fn has_room(&mut self, key: &WorkerKey, helper: bool) -> bool {
         let service = &self.cfg.service;
         let same_agent = self.workers.iter().filter(|(k, w)| w.busy && k.agent == key.agent).count();
-        if self.active_turns() >= service.max_active_turns || same_agent >= service.max_turns_per_agent {
+        let limit = |max: usize| if helper { max.saturating_sub(1).max(1) } else { max };
+        if self.active_turns() >= limit(service.max_active_turns) || same_agent >= limit(service.max_turns_per_agent) {
             return false;
         }
         if let Some(worker) = self.workers.get(key) {
@@ -379,6 +391,15 @@ impl Supervisor {
         failed
     }
 
+    /// Nobody needs this folder any more.
+    pub fn close_folder(&mut self, folder: &Path) {
+        let idle: Vec<WorkerKey> =
+            self.workers.iter().filter(|(k, w)| !w.busy && k.workspace == folder).map(|(k, _)| k.clone()).collect();
+        for key in idle {
+            self.stop(&key);
+        }
+    }
+
     pub fn close_idle(&mut self, older_than: Duration) {
         let idle: Vec<WorkerKey> = self
             .workers
@@ -421,7 +442,8 @@ pub fn context(
         workspace,
         spec,
         start_timeout: cfg.service.start_timeout(),
-        turn_timeout: cfg.service.turn_timeout(),
+        read_timeout: Duration::from_secs(cfg.service.turn_timeout_secs),
+        write_timeout: Duration::from_secs(cfg.service.write_timeout_secs),
         cancel_grace: cfg.service.cancel_grace(),
         events,
     })
@@ -452,6 +474,49 @@ mod tests {
         let (events, mut received) = mpsc::channel(1);
         watched(7, events, async { panic!("expected in this test") }).await;
         assert!(matches!(received.recv().await, Some(RuntimeEvent::Stopped { worker: 7 })));
+    }
+
+    #[tokio::test]
+    async fn helpers_leave_a_place_for_the_main_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("demo")).unwrap();
+        let agent = |name: &str| {
+            format!("[agents.{name}]\ncommand = \"/bin/cat\"\nprotocol = \"acp\"\nbot_token_env = \"{name}_T\"\n")
+        };
+        let text = format!(
+            "[service]\nmax_active_turns = 3\n[telegram]\nchat_id = -1001234567890\nowner_ids = [1]\nreceiver = \"a\"\n\
+             {}[projects.demo]\npath = \"demo\"\n",
+            ["a", "b", "c"].map(agent).concat()
+        );
+        let cfg = Arc::new(Config::parse(&text, dir.path()).unwrap());
+        let (events, _received) = mpsc::channel(8);
+        let mut supervisor = Supervisor::new(cfg, events);
+        let key = |agent: &str, folder: &str| WorkerKey {
+            conversation: "c".into(),
+            agent: agent.into(),
+            workspace: dir.path().join(folder),
+        };
+        let turn = |id| Turn {
+            id,
+            access: Access::Write,
+            session: None,
+            prompt: String::new(),
+            preamble: String::new(),
+            cancel: CancellationToken::new(),
+        };
+        assert!(supervisor.has_room(&key("a", "1"), true));
+        supervisor.start(key("a", "1"), turn(1)).unwrap();
+        assert!(!supervisor.has_room(&key("a", "2"), true), "a second helper of the same agent");
+        assert!(supervisor.has_room(&key("a", "demo"), false), "its main session");
+        supervisor.start(key("b", "2"), turn(2)).unwrap();
+        assert!(!supervisor.has_room(&key("c", "3"), true), "the last place is not for a helper");
+        assert!(supervisor.has_room(&key("c", "demo"), false));
+
+        supervisor.finished(&key("a", "1"));
+        supervisor.close_folder(&dir.path().join("1"));
+        supervisor.close_folder(&dir.path().join("2"));
+        assert!(supervisor.workers.contains_key(&key("b", "2")), "a busy one is left alone");
+        assert!(!supervisor.workers.contains_key(&key("a", "1")));
     }
 
     #[test]

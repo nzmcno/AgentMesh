@@ -11,9 +11,10 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::model::{ApprovalStatus, DecisionStatus, DeliveryState, Kind, Mode, TaskState, new_id, now_ms};
+use crate::model::{ApprovalStatus, DecisionStatus, DeliveryState, Kind, Mode, Room, TaskState, new_id, now_ms};
 
-const MIGRATIONS: [&str; 1] = [include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: [&str; 2] =
+    [include_str!("../migrations/0001_init.sql"), include_str!("../migrations/0002_rooms_and_inbox.sql")];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -184,7 +185,7 @@ pub struct Message {
     pub id: String,
     pub conversation_id: String,
     pub root_id: Option<String>,
-    /// A delegated task's id, or "D3 v2" for a vote.
+    /// A delegated task's id, "D3 v2" for a vote, or "part 2" of some work.
     pub subject: Option<String>,
     pub parent_id: Option<String>,
     pub sender: String,
@@ -219,6 +220,11 @@ impl Message {
     pub fn parent(mut self, parent: &Message) -> Self {
         self.parent_id = Some(parent.id.clone());
         self.generation = parent.generation + 1;
+        self
+    }
+
+    pub fn about(mut self, subject: Option<String>) -> Self {
+        self.subject = subject;
         self
     }
 
@@ -285,21 +291,43 @@ pub fn message(c: &Connection, id: &str) -> Result<Option<Message>> {
 
 /// Queue a turn for `agent`.
 pub fn queue_turn(c: &Connection, message_id: &str, agent: &str) -> Result<()> {
-    queue(c, message_id, "agent", agent)
+    queue(c, message_id, "agent", agent, Room::Main)
 }
 
 /// Queue a Telegram post through `bot`.
-pub fn queue_post(c: &Connection, message_id: &str, bot: &str) -> Result<()> {
-    queue(c, message_id, "telegram", bot)
+pub fn queue_post(c: &Connection, message_id: &str, bot: &str, room: Room) -> Result<()> {
+    queue(c, message_id, "telegram", bot, room)
 }
 
-fn queue(c: &Connection, message_id: &str, channel: &str, recipient: &str) -> Result<()> {
+fn queue(c: &Connection, message_id: &str, channel: &str, recipient: &str, room: Room) -> Result<()> {
     c.execute(
-        "INSERT INTO deliveries (message_id, channel, recipient, updated_ms) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO deliveries (message_id, channel, recipient, updated_ms, room) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT DO NOTHING",
-        params![message_id, channel, recipient, now_ms()],
+        params![message_id, channel, recipient, now_ms(), room],
     )?;
     Ok(())
+}
+
+/// Show a message in another room. False if it was posted already.
+pub fn move_post(c: &Connection, message_id: &str, room: Room) -> Result<bool> {
+    let n = c.execute(
+        "UPDATE deliveries SET room = ?2 WHERE message_id = ?1 AND channel = 'telegram' AND state = 'queued'",
+        params![message_id, room],
+    )?;
+    Ok(n > 0)
+}
+
+/// The last thing each agent said to the owner in this task, if it went only to
+/// the inner room.
+pub fn unseen_last_words(c: &Connection, root_id: &str) -> Result<Vec<Message>> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages m JOIN deliveries d ON d.message_id = m.id AND d.channel = 'telegram'
+         WHERE d.room = 'inner' AND m.seq IN (
+               SELECT max(seq) FROM messages
+               WHERE root_id = ?1 AND kind = 'answer' AND recipients = json_array('owner') GROUP BY sender)
+         ORDER BY m.seq"
+    );
+    Ok(c.prepare(&sql)?.query_map([root_id], message_row)?.collect::<rusqlite::Result<_>>()?)
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +390,30 @@ pub fn open_turns(c: &Connection, root_id: &str) -> Result<i64> {
     )?)
 }
 
+/// What the helper of a part still has to do or waits for: turns of its own, and
+/// questions of its that nobody has answered yet.
+pub fn open_for_helper(c: &Connection, root_id: &str, subject: &str, agent: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT count(*) FROM deliveries d JOIN messages m ON m.id = d.message_id
+         WHERE d.channel = 'agent' AND d.state IN ('queued','active') AND m.root_id = ?1 AND m.subject = ?2
+           AND (m.kind IN ('implement','answer') AND d.recipient = ?3 OR m.kind = 'question' AND m.sender = ?3)",
+        [root_id, subject, agent],
+        |r| r.get(0),
+    )?)
+}
+
+/// Drop what waits for the helper of a part, or was asked by it.
+pub fn cancel_helper(c: &Connection, root_id: &str, subject: &str) -> Result<()> {
+    c.execute(
+        "UPDATE deliveries SET state = 'cancelled', updated_ms = ?3
+         WHERE channel = 'agent' AND state = 'queued' AND message_id IN
+               (SELECT id FROM messages
+                WHERE root_id = ?1 AND subject = ?2 AND kind IN ('implement','answer','question'))",
+        params![root_id, subject, now_ms()],
+    )?;
+    Ok(())
+}
+
 pub fn queued_turns(c: &Connection) -> Result<usize> {
     let sql = "SELECT count(*) FROM deliveries WHERE channel = 'agent' AND state = 'queued'";
     Ok(usize::try_from(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)?)
@@ -398,12 +450,14 @@ pub fn cancel_queued(c: &Connection, root_id: &str) -> Result<usize> {
 }
 
 /// Visible messages after `after_seq`, oldest first, newest `limit` only.
-/// Commands and their answers belong to no task and are left out.
+/// Commands and their answers belong to no task and are left out, and so is
+/// what helpers say about their parts.
 pub fn recent_messages(c: &Connection, conversation_id: &str, after_seq: i64, limit: i64) -> Result<Vec<Message>> {
     let sql = format!(
         "SELECT {MESSAGE_COLS} FROM messages m
          WHERE m.conversation_id = ?1 AND m.seq > ?2
            AND m.root_id IS NOT NULL AND m.kind <> 'approval_request'
+           AND coalesce(m.subject, '') NOT LIKE 'part %'
            AND (m.kind = 'user' OR EXISTS (
                 SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.channel = 'telegram'))
          ORDER BY m.seq DESC LIMIT ?3"
@@ -415,8 +469,59 @@ pub fn recent_messages(c: &Connection, conversation_id: &str, after_seq: i64, li
     Ok(out)
 }
 
+/// Everything said about one part of some work, oldest first.
+pub fn messages_about(c: &Connection, root_id: &str, subject: &str, limit: i64) -> Result<Vec<Message>> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages m WHERE m.root_id = ?1 AND m.subject = ?2 ORDER BY m.seq DESC LIMIT ?3"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map(params![root_id, subject, limit], message_row)?;
+    let mut out: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
+    out.reverse();
+    Ok(out)
+}
+
+/// What was said anywhere but in `except`, oldest first, newest `limit` only.
+pub fn said_since(c: &Connection, after_seq: i64, except: &str, limit: i64) -> Result<Vec<Message>> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages m
+         WHERE m.seq > ?1 AND m.conversation_id <> ?2 AND m.root_id IS NOT NULL AND m.kind <> 'approval_request'
+           AND (m.kind = 'user' OR EXISTS (
+                SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.channel = 'telegram'))
+         ORDER BY m.seq DESC LIMIT ?3"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map(params![after_seq, except, limit], message_row)?;
+    let mut out: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
+    out.reverse();
+    Ok(out)
+}
+
 pub fn last_seq(c: &Connection) -> Result<i64> {
     Ok(c.query_row("SELECT coalesce(max(seq), 0) FROM messages", [], |r| r.get(0))?)
+}
+
+// ---- inbox ------------------------------------------------------------------
+
+/// Leave a message of the owner for the service.
+pub fn add_to_inbox(c: &Connection, topic_id: Option<i32>, text: &str) -> Result<i64> {
+    c.execute("INSERT INTO inbox (topic_id, text, created_ms) VALUES (?1, ?2, ?3)", params![topic_id, text, now_ms()])?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Remove and return what `team say` left: number, topic, text.
+pub fn take_inbox(c: &Connection) -> Result<Vec<(i64, Option<i32>, String)>> {
+    let mut stmt = c.prepare_cached("SELECT id, topic_id, text FROM inbox ORDER BY id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let out: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+    if !out.is_empty() {
+        c.execute("DELETE FROM inbox", [])?;
+    }
+    Ok(out)
+}
+
+pub fn in_inbox(c: &Connection, id: i64) -> Result<bool> {
+    Ok(c.query_row("SELECT count(*) FROM inbox WHERE id = ?1", [id], |r| r.get::<_, i64>(0))? > 0)
 }
 
 // ---- outbox ---------------------------------------------------------------
@@ -427,46 +532,72 @@ pub struct Post {
     pub message_id: String,
     pub bot: String,
     pub sender: String,
+    pub room: Room,
+    /// The conversation's place; the inner room has its own in the config.
     pub chat_id: i64,
     pub topic_id: Option<i32>,
+    pub project: String,
+    pub subject: Option<String>,
     pub kind: Kind,
     pub recipients: Vec<String>,
     pub body: String,
+    pub created_ms: i64,
     /// Approval id and action hash, for messages that carry buttons.
     pub approval: Option<(String, String)>,
 }
 
-/// The oldest post whose bot is not in `cooling_down`.
-pub fn next_post(c: &Connection, cooling_down: &[String]) -> Result<Option<Post>> {
-    Ok(c.query_row(
-        "SELECT d.id, m.id, d.recipient, m.sender, v.chat_id, v.topic_id, m.body, a.id, a.action_hash,
-                m.kind, m.recipients
-         FROM deliveries d
-         JOIN messages m ON m.id = d.message_id
-         JOIN conversations v ON v.id = m.conversation_id
-         LEFT JOIN approvals a ON a.message_id = m.id AND a.status = 'pending'
-         WHERE d.channel = 'telegram' AND d.state = 'queued' AND d.not_before_ms <= ?1
-           AND d.recipient NOT IN (SELECT value FROM json_each(?2))
-         ORDER BY d.id LIMIT 1",
-        params![now_ms(), serde_json::to_string(cooling_down)?],
-        |r| {
-            let approval: Option<String> = r.get(7)?;
-            let hash: Option<String> = r.get(8)?;
-            Ok(Post {
-                delivery_id: r.get(0)?,
-                message_id: r.get(1)?,
-                bot: r.get(2)?,
-                sender: r.get(3)?,
-                chat_id: r.get(4)?,
-                topic_id: r.get(5)?,
-                body: r.get(6)?,
-                kind: r.get(9)?,
-                recipients: json_col(r, 10)?,
-                approval: approval.zip(hash),
-            })
-        },
-    )
-    .optional()?)
+const SELECT_POST: &str = "
+    SELECT d.id, m.id, d.recipient, m.sender, v.chat_id, v.topic_id, m.body, a.id, a.action_hash,
+           m.kind, m.recipients, d.room, coalesce(r.project, v.project), m.subject, m.created_ms
+    FROM deliveries d
+    JOIN messages m ON m.id = d.message_id
+    JOIN conversations v ON v.id = m.conversation_id
+    LEFT JOIN tasks r ON r.id = m.root_id
+    LEFT JOIN approvals a ON a.message_id = m.id AND a.status = 'pending'
+    WHERE d.channel = 'telegram'";
+
+fn post_row(r: &Row<'_>) -> rusqlite::Result<Post> {
+    let approval: Option<String> = r.get(7)?;
+    let hash: Option<String> = r.get(8)?;
+    Ok(Post {
+        delivery_id: r.get(0)?,
+        message_id: r.get(1)?,
+        bot: r.get(2)?,
+        sender: r.get(3)?,
+        chat_id: r.get(4)?,
+        topic_id: r.get(5)?,
+        body: r.get(6)?,
+        kind: r.get(9)?,
+        recipients: json_col(r, 10)?,
+        approval: approval.zip(hash),
+        room: r.get(11)?,
+        project: r.get(12)?,
+        subject: r.get(13)?,
+        created_ms: r.get(14)?,
+    })
+}
+
+/// The oldest post for this room whose bot is not in `cooling_down`.
+pub fn next_post(c: &Connection, room: Room, cooling_down: &[String]) -> Result<Option<Post>> {
+    let sql = format!(
+        "{SELECT_POST} AND d.state = 'queued' AND d.not_before_ms <= ?1
+           AND d.recipient NOT IN (SELECT value FROM json_each(?2)) AND d.room = ?3
+         ORDER BY d.id LIMIT 1"
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![now_ms(), serde_json::to_string(cooling_down)?, room], post_row).optional()?)
+}
+
+/// Posts after a delivery id, oldest first, whether Telegram has them or not.
+pub fn posts_after(c: &Connection, delivery_id: i64) -> Result<Vec<Post>> {
+    let mut stmt = c.prepare_cached(&format!("{SELECT_POST} AND d.id > ?1 ORDER BY d.id LIMIT 200"))?;
+    Ok(stmt.query_map([delivery_id], post_row)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The id before the newest `n` posts.
+pub fn posts_before_last(c: &Connection, n: i64) -> Result<i64> {
+    let sql = "SELECT id FROM deliveries WHERE channel = 'telegram' ORDER BY id DESC LIMIT 1 OFFSET ?1";
+    Ok(c.query_row(sql, [n], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
 pub fn record_post(c: &Connection, chat_id: i64, tg_message_id: i32, message_id: &str) -> Result<()> {
@@ -568,6 +699,12 @@ pub fn task(c: &Connection, id: &str) -> Result<Option<Task>> {
     Ok(c.query_row(&sql, [id], task_row).optional()?)
 }
 
+/// How a task ended; empty while it runs.
+pub fn result(c: &Connection, id: &str) -> Result<String> {
+    let result = c.query_row("SELECT result FROM tasks WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0));
+    Ok(result.optional()?.flatten().unwrap_or_default())
+}
+
 /// Running root tasks, newest first; of one conversation or of all.
 pub fn running_roots(c: &Connection, conversation_id: Option<&str>) -> Result<Vec<Task>> {
     let sql = format!(
@@ -578,6 +715,17 @@ pub fn running_roots(c: &Connection, conversation_id: Option<&str>) -> Result<Ve
     let mut stmt = c.prepare(&sql)?;
     let rows = stmt.query_map([conversation_id], task_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Root tasks outside `except` that run or changed since `since_ms`, oldest first.
+pub fn roots_since(c: &Connection, since_ms: i64, except: &str) -> Result<Vec<Task>> {
+    let sql = format!(
+        "SELECT {TASK_COLS} FROM tasks
+         WHERE id = root_id AND conversation_id <> ?2 AND (state = 'running' OR updated_ms > ?1)
+         ORDER BY created_ms, rowid"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    Ok(stmt.query_map(params![since_ms, except], task_row)?.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Only a running task can change state, so a late result never revives one.
@@ -641,12 +789,15 @@ pub fn claim_turn(c: &Connection, root_id: &str, deliveries: &[i64]) -> Result<C
     if now_ms() >= root.deadline_ms {
         return Ok(Claim::OutOfBudget("time limit"));
     }
+    // What started before it may have made this turn unnecessary.
+    let queued = "SELECT count(*) FROM deliveries WHERE id = ?1 AND state = 'queued'";
     for id in deliveries {
-        let n = c.execute(
-            "UPDATE deliveries SET state = 'active', updated_ms = ?2 WHERE id = ?1 AND state = 'queued'",
-            params![id, now_ms()],
-        )?;
-        anyhow::ensure!(n == 1, "delivery {id} is not queued");
+        if c.query_row(queued, [id], |r| r.get::<_, i64>(0))? == 0 {
+            return Ok(Claim::Gone);
+        }
+    }
+    for id in deliveries {
+        c.execute("UPDATE deliveries SET state = 'active', updated_ms = ?2 WHERE id = ?1", params![id, now_ms()])?;
     }
     c.execute("UPDATE tasks SET turns_used = turns_used + 1 WHERE id = ?1", [root_id])?;
     Ok(Claim::Claimed)
@@ -1010,6 +1161,24 @@ mod tests {
     }
 
     #[test]
+    fn a_database_of_the_first_version_keeps_its_waiting_posts() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        c.execute_batch(
+            "INSERT INTO conversations (id, chat_id, project, mode, last_agents) VALUES ('c', -1, 'p', 'auto', '[]');
+             INSERT INTO messages (id, conversation_id, sender, kind, recipients, body, created_ms)
+             VALUES ('m', 'c', 'claude', 'answer', '[]', 'hello', 1);
+             INSERT INTO deliveries (message_id, channel, recipient, updated_ms) VALUES ('m', 'telegram', 'claude', 1);",
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        let post = next_post(&c, Room::Main, &[]).unwrap().unwrap();
+        assert_eq!((post.body.as_str(), post.room, post.project.as_str()), ("hello", Room::Main, "p"));
+        assert!(take_inbox(&c).unwrap().is_empty());
+    }
+
+    #[test]
     fn the_same_dedupe_key_is_stored_once() {
         let c = db();
         let a = Message::new("c", "owner", Kind::User, "one");
@@ -1057,15 +1226,15 @@ mod tests {
         let c = db();
         let r = root(&c, 9, now_ms() + 60_000);
         let m = turn(&c, &r, Kind::Question, None, &["codex", "agy"]);
-        queue_post(&c, &m.id, "claude").unwrap();
+        queue_post(&c, &m.id, "claude", Room::Main).unwrap();
         let q = startable_turns(&c).unwrap();
         claim_turn(&c, &r.id, &[q[0].delivery_id]).unwrap();
-        let post = next_post(&c, &[]).unwrap().unwrap();
+        let post = next_post(&c, Room::Main, &[]).unwrap().unwrap();
         set_delivery(&c, post.delivery_id, DeliveryState::Active, None).unwrap();
 
         let hit = mark_interrupted(&c).unwrap();
         assert_eq!(hit.iter().map(|t| t.agent.as_str()).collect::<Vec<_>>(), ["codex"]);
-        assert!(next_post(&c, &[]).unwrap().is_none(), "an uncertain post is not repeated");
+        assert!(next_post(&c, Room::Main, &[]).unwrap().is_none(), "an uncertain post is not repeated");
         assert_eq!(startable_turns(&c).unwrap().len(), 1);
     }
 

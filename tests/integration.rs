@@ -5,7 +5,7 @@ mod support;
 use serde_json::json;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use support::{CHAT, Failure, OWNER, Setup, Team, act, alive, message, now_ms, user, wait};
+use support::{CHAT, Failure, INNER, OWNER, REPORTS, Setup, Team, act, alive, message, now_ms, user, wait};
 
 fn git(team: &Team, args: &[&str]) -> String {
     let out = Command::new("git").args(args).current_dir(team.project()).output().unwrap();
@@ -80,7 +80,7 @@ fn strangers_and_other_groups_are_ignored() {
 
 #[test]
 fn several_receiving_bots_still_give_one_turn() {
-    let team = Team::with(Setup { service: "", limits: "", poll_all: true }, |_| {});
+    let team = Team::with(Setup { poll_all: true, ..Setup::default() }, |_| {});
     team.say("@codex once please");
     team.post("ok");
     std::thread::sleep(Duration::from_millis(300));
@@ -90,7 +90,7 @@ fn several_receiving_bots_still_give_one_turn() {
 
 #[test]
 fn a_disabled_agent_needs_no_bot() {
-    let team = Team::with(Setup { service: "", limits: "", poll_all: false }, |team| {
+    let team = Team::with(Setup { ..Setup::default() }, |team| {
         let path = team.dir.path().join("config.toml");
         let text = std::fs::read_to_string(&path).unwrap();
         let text = text.replace("[agents.agy]", "[agents.agy]\nenabled = false").replace("T_agy", "T_missing");
@@ -139,7 +139,7 @@ fn agents_run_in_parallel_but_a_session_has_one_turn_at_a_time() {
 
 #[test]
 fn a_debate_starts_independently_and_ends_with_a_vote_on_the_final_text() {
-    let team = Team::with(Setup { service: "", limits: "max_turns = 40", poll_all: false }, |_| {});
+    let team = Team::with(Setup { limits: "max_turns = 40", ..Setup::default() }, |_| {});
     let agents = ["claude", "codex", "opencode"];
     for agent in agents {
         team.rules(agent, json!([
@@ -213,7 +213,7 @@ fn stop_ends_the_turn_and_everything_the_agent_started() {
 
 #[test]
 fn an_agent_that_ignores_the_cancellation_is_killed() {
-    let team = Team::with(Setup { service: "cancel_grace_secs = 1", limits: "", poll_all: false }, |_| {});
+    let team = Team::with(Setup { service: "cancel_grace_secs = 1", ..Setup::default() }, |_| {});
     team.rules("claude", json!([{ "when": "hang", "do": [{ "child": 1 }, { "hang": 1 }] }]));
     team.say("@claude hang");
     let child = team.event("claude", "child", 1).1.as_i64().unwrap();
@@ -248,7 +248,7 @@ fn stop_works_while_the_database_is_blocked() {
 
 #[test]
 fn idle_agents_are_closed_and_their_session_continues_later() {
-    let team = Team::with(Setup { service: "idle_timeout_secs = 1", limits: "", poll_all: false }, |_| {});
+    let team = Team::with(Setup { service: "idle_timeout_secs = 1", ..Setup::default() }, |_| {});
     for agent in ["claude", "codex"] {
         team.say(&format!("@{agent} first"));
         team.event(agent, "turn_end", 1);
@@ -266,7 +266,7 @@ fn idle_agents_are_closed_and_their_session_continues_later() {
 
 #[test]
 fn a_lost_session_is_replaced_and_the_owner_is_told() {
-    let team = Team::with(Setup { service: "idle_timeout_secs = 1", limits: "", poll_all: false }, |_| {});
+    let team = Team::with(Setup { service: "idle_timeout_secs = 1", ..Setup::default() }, |_| {});
     for agent in ["claude", "codex"] {
         team.say(&format!("@{agent} remember the number 4711"));
         team.event(agent, "eof", 1);
@@ -315,7 +315,7 @@ fn provider_errors_and_garbage_are_handled() {
 
 #[test]
 fn incompatible_and_wrongly_billed_agents_are_refused() {
-    let team = Team::with(Setup { service: "", limits: "", poll_all: false }, |team| {
+    let team = Team::with(Setup { ..Setup::default() }, |team| {
         std::fs::write(team.dir.path().join("agy/options.json"), r#"{"version": 2}"#).unwrap();
         std::fs::write(team.dir.path().join("codex/options.json"), r#"{"account": "apiKey"}"#).unwrap();
     });
@@ -328,7 +328,7 @@ fn incompatible_and_wrongly_billed_agents_are_refused() {
 
 #[test]
 fn modes_can_also_be_offered_as_a_session_option() {
-    let team = Team::with(Setup { service: "", limits: "", poll_all: false }, |team| {
+    let team = Team::with(Setup { ..Setup::default() }, |team| {
         std::fs::write(team.dir.path().join("claude/options.json"), r#"{"mode_option": true}"#).unwrap();
     });
     for n in 1..=2 {
@@ -341,7 +341,7 @@ fn modes_can_also_be_offered_as_a_session_option() {
 
 #[test]
 fn a_refusal_that_ends_the_turn_is_explained() {
-    let team = Team::with(Setup { service: "", limits: "", poll_all: false }, |team| {
+    let team = Team::with(Setup { ..Setup::default() }, |team| {
         std::fs::write(team.dir.path().join("opencode/options.json"), r#"{"refusal_ends_turn": true}"#).unwrap();
     });
     team.rules("opencode", json!([{ "when": "edit", "do": [{ "ask": { "kind": "edit", "path": "README" } }] }]));
@@ -439,7 +439,7 @@ fn an_approval_is_bound_to_the_owner_the_message_and_one_use() {
 
 #[test]
 fn an_unanswered_approval_expires_as_a_refusal() {
-    let team = Team::with(Setup { service: "approval_timeout_secs = 1", limits: "", poll_all: false }, |_| {});
+    let team = Team::with(Setup { service: "approval_timeout_secs = 1", ..Setup::default() }, |_| {});
     team.rules(
         "claude",
         json!([{ "when": "run", "do": [
@@ -489,7 +489,7 @@ fn an_implementation_is_reviewed_on_its_own_branch() {
     std::fs::write(team.project().join(".git/info/attributes"), "*.txt filter=spy\n").unwrap();
     team.rules("codex", json!([
         { "when": "what about zero", "do": [{ "write": { "path": "lib.txt", "text": "v2\n" } }, { "say": "Handled zero." }] },
-        { "when": "Make the change", "do": [
+        { "when": "Do your part", "do": [
             { "ask": { "kind": "edit", "path": "lib.txt" } },
             { "write": { "path": "lib.txt", "text": "v1\n" } },
             { "say": "Added lib.txt." },
@@ -535,7 +535,7 @@ fn stopping_waits_for_a_commit_and_the_next_start_goes_on() {
     std::fs::write(team.project().join(".git/info/attributes"), "*.txt filter=slow\n").unwrap();
     team.rules(
         "codex",
-        json!([{ "when": "Make the change", "do": [
+        json!([{ "when": "Do your part", "do": [
             { "write": { "path": "lib.txt", "text": "v1\n" } }, { "say": "Added lib.txt." },
         ] }]),
     );
@@ -551,6 +551,131 @@ fn stopping_waits_for_a_commit_and_the_next_start_goes_on() {
 
     team.launch();
     team.post("git merge");
+}
+
+// ---- shared work, rooms and the command line --------------------------------------------------------
+
+#[test]
+fn work_is_shared_out_and_comes_together_on_one_branch() {
+    let team = Team::with(Setup { rooms: true, ..Setup::default() }, |_| {});
+    let part = |id: &str, agent: &str, task: &str| json!({ "id": id, "agent": agent, "title": task, "task": task });
+    let plan = json!([{ "type": "plan_work", "parts": [
+        part("1", "codex", "write the parser"),
+        part("2", "opencode", "write the printer"),
+    ] }]);
+    let both = "Solve the conflicts";
+    let write = |path: &str, text: &str| json!({ "write": { "path": path, "text": text } });
+    let review = act("Read it.", json!([{ "type": "review", "verdict": "approve", "comments": "good" }]));
+    let question = act("One thing.", json!([{ "type": "send_message", "to": ["claude"], "text": "Tabs or spaces?" }]));
+    team.rules(
+        "claude",
+        json!([
+            { "when": "Decide on the plan", "do": [{ "say": act("Two parts.", plan) }] },
+            { "when": "Say how you would share this out", "do": [{ "say": "Parser and printer." }] },
+            { "when": "Tabs or spaces?", "do": [{ "say": "Tabs." }] },
+            { "when": "All parts are in this folder", "do": [{ "say": "Both work together." }] },
+            { "when": "Review the change", "do": [{ "say": review }] },
+        ]),
+    );
+    team.rules(
+        "codex",
+        json!([
+            { "when": "Say how you would share this out", "do": [{ "say": "As you like." }] },
+            { "when": "Review the change", "do": [{ "say": review }] },
+            // Both write the same file, so whoever comes second has a conflict.
+            { "when": both, "do": [write("shared.txt", "both\n"), { "say": "Put together." }] },
+            { "when": "write the parser", "do": [
+                write("parser.txt", "p\n"), write("shared.txt", "parser\n"), { "say": "The parser is there." },
+            ] },
+        ]),
+    );
+    team.rules(
+        "opencode",
+        json!([
+            { "when": "Say how you would share this out", "do": [{ "say": "As you like." }] },
+            { "when": "Review the change", "do": [{ "say": review }] },
+            { "when": both, "do": [write("shared.txt", "both\n"), { "say": "Put together." }] },
+            { "when": "Tabs.", "do": [
+                write("printer.txt", "t\n"), write("shared.txt", "printer\n"), { "say": "The printer is there." },
+            ] },
+            { "when": "write the printer", "do": [{ "say": question }] },
+        ]),
+    );
+    team.say("/work @claude @codex @opencode a parser and a printer");
+    let end = team.post("All 2 parts are done.");
+
+    let sent = team.telegram.sent();
+    let place = |needle: &str| sent.iter().find(|s| s.text.contains(needle)).map(|s| (s.chat, s.silent));
+    assert_eq!((end.chat, end.silent), (CHAT, false));
+    for text in ["1. codex: write the parser, review opencode", "Both work together.", "Part 1 is done (codex)"] {
+        assert_eq!(place(text), Some((CHAT, false)), "{text}");
+    }
+    for text in
+        ["Parser and printer.", "[demo, part 2] → @claude\nTabs or spaces?", "The parser is there.", "Put together."]
+    {
+        assert_eq!(place(text), Some((INNER, true)), "{text}: {sent:#?}");
+    }
+
+    let branches = git(&team, &["branch", "--list", "--format=%(refname:short)"]);
+    let branches: Vec<&str> = branches.lines().filter(|b| *b != "main").collect();
+    assert_eq!(branches.len(), 1, "the branches of the parts are gone: {branches:?}");
+    let show = |file: &str| git(&team, &["show", &format!("{}:{file}", branches[0])]);
+    assert_eq!(
+        (show("parser.txt"), show("printer.txt"), show("shared.txt")),
+        ("p\n".into(), "t\n".into(), "both\n".into())
+    );
+    assert_eq!(git(&team, &["log", "--format=%s", "main"]).trim(), "first", "main was changed");
+    assert_eq!(std::fs::read_dir(team.dir.path().join("state/worktrees/demo")).unwrap().count(), 1);
+    let folder =
+        |agent: &str| team.events(agent, "start").into_iter().map(|(_, d)| d["cwd"].to_string()).collect::<Vec<_>>();
+    assert!(
+        folder("codex").iter().any(|f| f.ends_with("-1\"")) && folder("opencode").iter().any(|f| f.ends_with("-2\""))
+    );
+
+    // What the reporter makes of it.
+    // Buttons would not work in its room, so it is never asked for permission.
+    team.rules(
+        "agy",
+        json!([{ "when": "Write the report", "do": [
+            { "ask": { "kind": "execute", "command": "make" } }, { "say": "A parser and a printer are ready." },
+        ] }]),
+    );
+    team.say("/report");
+    let report = team.post("A parser and a printer are ready.");
+    assert_eq!((report.chat, report.bot.as_str(), report.silent), (REPORTS, "agy", false));
+    assert!(report.text.starts_with("📋 Report\n"));
+    assert_eq!(team.event("agy", "permission", 1).1, "no");
+    assert!(team.telegram.sent().iter().all(|s| s.buttons.is_empty()));
+}
+
+#[test]
+fn the_command_line_starts_work_and_follows_the_rooms() {
+    let mut team = Team::start();
+    let unknown = format!("{}:{}", 99_887_766, "x".repeat(35));
+    let text = format!("All green. \u{1b}[2J 1234:bot-secret-agy {unknown}");
+    team.rules("codex", json!([{ "when": "nightly", "do": [{ "say": text }] }]));
+    let run = |args: &[&str]| {
+        let out = team.command(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&["say", "@codex", "check the nightly build"]), (true, "sent\n".into()));
+    assert_eq!(team.post("From your computer:\n@codex check the nightly build").bot, "claude");
+    assert_eq!(team.post("All green.").bot, "codex");
+
+    let mut watch = team.command(&["watch"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    watch.kill().unwrap();
+    let seen = String::from_utf8(watch.wait_with_output().unwrap().stdout).unwrap();
+    let shown = "main · codex\nAll green. [2J [redacted] [redacted]\n";
+    assert!(seen.contains(shown), "no control characters and no tokens: {seen:?}");
+
+    // Nobody is there to take it, and nothing is lost.
+    team.stop();
+    let out = team.command(&["say", "@codex nightly again"]).output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().starts_with("saved;"));
+    team.launch();
+    team.post("nightly again");
+    wait("the second answer", || (team.posted("All green.") == 2).then_some(()));
 }
 
 // ---- schedules ---------------------------------------------------------------------------------------

@@ -88,13 +88,32 @@ TEAM_LIVE_CONFIG=config.toml cargo test --test live -- --ignored --nocapture
 
 Repeat it after updating an agent program. Keep `can_write = false` for an agent that fails the writing check.
 
+## From the command line
+
+As the service user, also while the service runs:
+
+| Command | Does |
+|---|---|
+| `team say "<text>"` | The same as writing it in the group, commands included. `--topic <id>` for another topic |
+| `team watch` | The newest messages of all rooms, and then each new one. Ctrl-C ends it |
+
+```bash
+sudo -u agent-team team say "@codex summarise the failed build" --config /etc/agent-team/config.toml
+```
+
+If the service is not running, the text is kept and handled at the next start.
+
 ## Stop
 
 `/stop` ends the tasks of one chat or topic, `/pause` keeps new turns from starting anywhere. `systemctl stop
 agent-team` ends the service and all agents.
 
-After a restart, turns that were running are reported as interrupted and **not** repeated. Waiting turns continue, and
-messages you sent meanwhile are answered (Telegram keeps them for 24 hours).
+After a restart, turns that were running are reported as interrupted and **not** repeated. The exceptions are in `/work`
+and `/implement`: a helper goes on, once, after looking at what is in its folder, and turns that only plan or review
+start again. If Git was killed halfway, the next start can wait up to a minute until its lock is certainly abandoned.
+Waiting turns continue, and messages you sent meanwhile are answered (Telegram keeps them for 24 hours).
+
+`writable`, `can_write` and `enabled` are read at the start. Taking one away also counts for work that is under way.
 
 ## Backup and restore
 
@@ -125,4 +144,6 @@ a newer database. Update one agent program at a time and run `team doctor`.
 | "hit a usage limit" | Wait, or ask another agent. Nothing is retried on its own |
 | "N message(s) may not have reached Telegram" | The connection broke while sending. Look in the chat; the text is in the database |
 | "another instance is using …" | The service is already running |
-| A worktree is left over | `git worktree list` in the project, then `git worktree remove <path>` |
+| Nothing arrives in the inner or the reports room | Wrong `chat_id` or `topic_id`, or a bot is not in that group. The log names the error, `/status` counts the messages |
+| A helper waits although nothing runs | `/status` says what for. Each agent has one helper at a time in a project |
+| A worktree is left over | Folders of merged parts are removed. The one of the whole job stays, and those of parts that failed: `git worktree list` in the project, then `git worktree remove <path>` |

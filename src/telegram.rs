@@ -14,14 +14,14 @@ use teloxide_core::types::{
     ThreadId, Update, UpdateKind,
 };
 use teloxide_core::{ApiError, Bot, RequestError};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
+use crate::config::{Config, Place};
 use crate::coordinator::{Control, Direct, Press, StopSwitch, button, is_stop_command};
 use crate::flow::Inbound;
-use crate::model::{COORDINATOR, DeliveryState, Kind, millis};
+use crate::model::{COORDINATOR, DeliveryState, Kind, OWNER, Room, millis};
 use crate::redact::{redact, register};
 use crate::store::{self, Post, Store};
 
@@ -92,8 +92,9 @@ pub enum Accepted {
     Press(Press),
 }
 
-/// The only way in: text from an owner, in the configured group. Everything
-/// else is dropped before any other code sees it.
+/// The only way in: text from an owner, in the configured group and not in a
+/// room that only shows things. Everything else is dropped before any other
+/// code sees it.
 pub fn accept(cfg: &Config, bot: &str, update: Update) -> Option<Accepted> {
     let is_owner = |user: &teloxide_core::types::User| !user.is_bot && cfg.telegram.owner_ids.contains(&user.id.0);
     match update.kind {
@@ -101,10 +102,14 @@ pub fn accept(cfg: &Config, bot: &str, update: Update) -> Option<Accepted> {
             if m.chat.id.0 != cfg.telegram.chat_id || !m.from.as_ref().is_some_and(is_owner) {
                 return None;
             }
+            // Replies carry a thread id in ordinary groups as well.
+            let topic_id = m.thread_id.filter(|_| m.is_topic_message).map(|t| t.0.0);
+            if cfg.telegram.is_display(Place { chat_id: m.chat.id.0, topic_id }) {
+                return None;
+            }
             Some(Accepted::Message(Inbound {
                 chat_id: m.chat.id.0,
-                // Replies carry a thread id in ordinary groups as well.
-                topic_id: m.thread_id.filter(|_| m.is_topic_message).map(|t| t.0.0),
+                topic_id,
                 message_id: m.id.0,
                 reply_to: m.reply_to_message().map(|r| r.id.0),
                 forwarded: m.forward_origin().is_some() || m.via_bot.is_some(),
@@ -219,15 +224,24 @@ enum Outcome {
     Unclear(String),
 }
 
-/// Post stored messages in order until shutdown.
-pub async fn send_outbox(bots: Arc<Bots>, store: Store, wake: Arc<Notify>, shutdown: CancellationToken) -> Result<()> {
+/// Post the stored messages of one room in order until shutdown. Each room has
+/// its own sender, so a busy inner room does not hold up the main one. `fixed`
+/// is the place of a room that is not where the conversation is.
+pub async fn send_outbox(
+    bots: Arc<Bots>,
+    store: Store,
+    room: Room,
+    fixed: Option<Place>,
+    mut wake: watch::Receiver<()>,
+    shutdown: CancellationToken,
+) -> Result<()> {
     let mut cooling: HashMap<String, Instant> = HashMap::new();
     while !shutdown.is_cancelled() {
         cooling.retain(|_, until| *until > Instant::now());
         let waiting: Vec<String> = cooling.keys().cloned().collect();
         let post = store
             .tx(move |c| {
-                let post = store::next_post(c, &waiting)?;
+                let post = store::next_post(c, room, &waiting)?;
                 if let Some(post) = &post {
                     store::set_delivery(c, post.delivery_id, DeliveryState::Active, None)?;
                 }
@@ -237,12 +251,13 @@ pub async fn send_outbox(bots: Arc<Bots>, store: Store, wake: Arc<Notify>, shutd
         let Some(post) = post else {
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                () = wake.notified() => {}
+                Ok(()) = wake.changed() => {}
                 () = sleep(Duration::from_secs(1)) => {}
             }
             continue;
         };
-        let outcome = send_post(bots.get(&post.bot), &post).await;
+        let place = fixed.unwrap_or(Place { chat_id: post.chat_id, topic_id: post.topic_id });
+        let outcome = send_post(bots.get(&post.bot), &post, place).await;
         if let Outcome::Later(pause) = &outcome {
             cooling.insert(post.bot.clone(), Instant::now() + *pause);
         }
@@ -250,7 +265,7 @@ pub async fn send_outbox(bots: Arc<Bots>, store: Store, wake: Arc<Notify>, shutd
             .tx(move |c| match outcome {
                 Outcome::Sent(ids) => {
                     for id in ids {
-                        store::record_post(c, post.chat_id, id, &post.message_id)?;
+                        store::record_post(c, place.chat_id, id, &post.message_id)?;
                     }
                     store::set_delivery(c, post.delivery_id, DeliveryState::Done, None)
                 }
@@ -269,12 +284,15 @@ pub async fn send_outbox(bots: Arc<Bots>, store: Store, wake: Arc<Notify>, shutd
     Ok(())
 }
 
-async fn send_post(bot: &Bot, post: &Post) -> Outcome {
+async fn send_post(bot: &Bot, post: &Post, place: Place) -> Outcome {
     let mut sent = vec![];
     for part in split(&redact(&render(post))) {
         loop {
-            let mut request = bot.send_message(ChatId(post.chat_id), &part);
-            if let Some(topic) = post.topic_id {
+            let mut request = bot.send_message(ChatId(place.chat_id), &part);
+            if post.room == Room::Inner {
+                request = request.disable_notification(true); // there to be looked up
+            }
+            if let Some(topic) = place.topic_id {
                 request = request.message_thread_id(ThreadId(MessageId(topic)));
             }
             if let Some((id, hash)) = &post.approval {
@@ -304,16 +322,27 @@ async fn send_post(bot: &Bot, post: &Post) -> Outcome {
     Outcome::Sent(sent)
 }
 
-fn render(post: &Post) -> String {
-    if post.sender == COORDINATOR {
-        return if post.approval.is_some() { format!("🔐 {}", post.body) } else { format!("⚙️ {}", post.body) };
+pub fn render(post: &Post) -> String {
+    let mut head = String::new();
+    if post.room == Room::Inner {
+        // The inner room shows every project and every part in one place.
+        let part = post.subject.as_deref().filter(|s| s.starts_with("part "));
+        head = part.map_or_else(|| format!("[{}] ", post.project), |part| format!("[{}, {part}] ", post.project));
     }
-    if matches!(post.kind, Kind::Question | Kind::Delegation) {
-        let names: Vec<String> = post.recipients.iter().map(|r| format!("@{r}")).collect();
-        let what = if post.kind == Kind::Delegation { " (task)" } else { "" };
-        return format!("→ {}{what}\n{}", names.join(" "), post.body);
+    let to: Vec<String> = post.recipients.iter().filter(|r| *r != OWNER).map(|r| format!("@{r}")).collect();
+    match post.kind {
+        Kind::ApprovalRequest => head.push_str("🔐 "),
+        Kind::Question => head.push_str(&format!("→ {}", to.join(" "))),
+        Kind::Delegation => head.push_str(&format!("→ {} (task)", to.join(" "))),
+        Kind::Report => head.push_str("📋 Report"),
+        Kind::User => head.push_str("⌨️ From your computer:"),
+        Kind::Answer if post.room == Room::Inner && !to.is_empty() => head.push_str(&format!("→ {}", to.join(" "))),
+        _ if post.sender == COORDINATOR => head.push_str("⚙️ "),
+        _ => {}
     }
-    post.body.clone()
+    // Who is meant goes above the text, a symbol in front of it.
+    let gap = if head.is_empty() || head.ends_with(' ') { "" } else { "\n" };
+    format!("{head}{gap}{}", post.body)
 }
 
 /// Cut into messages Telegram accepts, preferably between lines or words.
@@ -441,6 +470,46 @@ mod tests {
         };
         assert_eq!(topic(json!({ "message_thread_id": 12 })), None);
         assert_eq!(topic(json!({ "message_thread_id": 12, "is_topic_message": true })), Some(12));
+    }
+
+    #[test]
+    fn nothing_is_read_from_a_room_that_only_shows_things() {
+        let (_dir, mut cfg) = cfg();
+        cfg.telegram.inner = Some(Place { chat_id: CHAT, topic_id: Some(12) });
+        let ok = |topic: i32| {
+            let extra = json!({ "message_thread_id": topic, "is_topic_message": true });
+            accept(&cfg, "codex", message(user(7, false), CHAT, extra)).is_some()
+        };
+        assert!(!ok(12) && ok(13));
+    }
+
+    #[test]
+    fn posts_say_who_is_meant_and_where_they_belong() {
+        let post = |room, kind, sender: &str, to: &[&str], subject: Option<&str>| {
+            render(&Post {
+                delivery_id: 1,
+                message_id: "m".into(),
+                bot: sender.into(),
+                sender: sender.into(),
+                room,
+                chat_id: CHAT,
+                topic_id: None,
+                project: "demo".into(),
+                subject: subject.map(str::to_owned),
+                kind,
+                recipients: to.iter().map(ToString::to_string).collect(),
+                body: "text".into(),
+                created_ms: 0,
+                approval: None,
+            })
+        };
+        use Room::{Inner, Main};
+        assert_eq!(post(Main, Kind::Answer, "codex", &[OWNER], None), "text");
+        assert_eq!(post(Main, Kind::Question, "codex", &["agy", "claude"], None), "→ @agy @claude\ntext");
+        assert_eq!(post(Main, Kind::Notice, COORDINATOR, &[], None), "⚙️ text");
+        assert_eq!(post(Inner, Kind::Answer, "agy", &["codex"], Some("part 2")), "[demo, part 2] → @codex\ntext");
+        assert_eq!(post(Inner, Kind::Critique, "agy", &[], Some("D1 v1")), "[demo] text");
+        assert_eq!(post(Inner, Kind::Notice, COORDINATOR, &[], None), "[demo] ⚙️ text");
     }
 
     proptest::proptest! {

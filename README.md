@@ -1,19 +1,20 @@
 # AgentMesh
 
-Claude, Codex, Antigravity (AGY) and OpenCode as four bots in one private Telegram group. You talk to one, several or
-all of them. They ask each other questions, discuss proposals, vote, and write and review code.
+Claude, Codex, Antigravity (AGY) and OpenCode as bots in one private Telegram group. You talk to one, several or all of
+them. They ask each other questions, discuss proposals, vote, share out work, and write and review code. You do not need
+all four.
 
 One small Rust program coordinates them. It uses the agent programs you already have with their own sign-in. It needs
 no other AI service, no server port and no other database than one SQLite file.
 
 ```text
 You:       @claude is the retry logic in the client safe?
-claude:    Codex wrote it, I am asking.
-claude:    → @codex
-           Can a request be sent twice after a timeout?
-codex:     Yes, POST is repeated in client.rs. It needs an idempotency key.
+             (asks Codex in the inner room, and gets an answer)
 claude:    Not safe yet: after a timeout a POST may be sent twice. I suggest an idempotency key.
-You:       /implement @codex @claude add the idempotency key
+You:       /work   (as a reply)
+claude:    1. codex: the key in the client, review claude
+           2. claude: the check on the server, review codex
+           Then claude checks the whole.
 ```
 
 > **State of this version.** Everything below is tested with scripted agents and an imitation of Telegram, on
@@ -74,6 +75,22 @@ export OPENCODE_BOT_TOKEN=...
 
 An agent with `enabled = false` needs no bot and no token, unless it is the receiver.
 
+**The inner and the reports room** are optional. The easiest way is two topics in the same group: create them, copy the
+link of a message in each, such as `https://t.me/c/1234567890/12/34`, and use the number in the middle, here 12, as
+`topic_id`. Then mute the inner topic. For a separate group or channel, add the bots there as well, in a channel as
+administrators.
+
+```toml
+[telegram.inner]
+chat_id = -1001234567890
+topic_id = 12
+
+[telegram.reports]
+chat_id = -1001234567890
+topic_id = 13
+agent = "claude"          # leave out for a plain list, which costs no turn
+```
+
 ### 5. Check and start
 
 Checks the setup without sending a prompt or a message:
@@ -99,35 +116,41 @@ and troubleshooting.
 
 ## How the group works
 
-**You and the four agents share one group, but the agents do not read each other there.** AgentMesh reads only what you
-write, decides who gets it, and passes messages between the agents itself. The group shows you a copy of everything
-they say to each other.
+**You talk to up to four main agents, one for each AI you connect. They talk to each other, share out the work, and let
+helpers do it.** You read only what is meant for you. Everything else is there if you want to look.
 
-### Who is connected to whom
+### Three rooms
 
 ```mermaid
 flowchart TB
-    subgraph GROUP["Telegram group: what you see"]
-        YOU(["You"])
-        BOTS["The bots of Claude, Codex, AGY and OpenCode"]
-    end
+    YOU(["You"])
+    MAIN["Main room<br/>your questions, answers to you,<br/>plans, results, approvals"]
     AM["AgentMesh<br/>decides who gets which message"]
-    CL["Claude"]
-    CO["Codex"]
-    AG["AGY"]
-    OC["OpenCode"]
-    PF["Project folder<br/>all four can read it"]
-    YOU <-->|"chat"| BOTS
-    BOTS <-->|"in: what you write<br/>out: what the agents say"| AM
-    AM <--> CL
-    AM <--> CO
+    AG["Claude, Codex, AGY, OpenCode<br/>and their helpers"]
+    INNER["Inner room<br/>everything the agents<br/>say to each other"]
+    REP["Reports room<br/>a summary every 4 hours"]
+    YOU <-->|"chat"| MAIN
+    MAIN <--> AM
     AM <--> AG
-    AM <--> OC
-    CL & CO & AG & OC --- PF
+    AM -->|"silent"| INNER
+    AM --> REP
 ```
 
-There is no line between two agents: everything goes through AgentMesh. One bot, the receiver, reads your messages for
-all four. Each agent answers through its own bot, so you always see who is speaking.
+| Room | Needed? | What is in it |
+|---|---|---|
+| **Main** | Yes | What you write, what the agents answer **you**, plans, progress, results, questions for your approval |
+| **Inner** | No | The agents' questions and answers to each other, proposals, votes, reviews, what helpers report. In full, without a notification sound |
+| **Reports** | No | Every four hours: what needs you, what got done, what is still running. Nothing if nothing happened |
+
+A room is a topic of your group, or a group or channel of its own. Without an inner room, everything is in the main
+room. In the inner and the reports room nobody reads what you write.
+
+AgentMesh sorts by **who a message is for**, not by its length, and no AI decides what you get to see. While an agent
+is still waiting for others, its words are inner talk; its last answer is yours.
+
+The agents do not read each other in Telegram. AgentMesh passes their messages on and posts a copy, so there is no line
+between two agents. One bot, the receiver, reads your messages for all. Each agent answers through its own bot, so you
+always see who is speaking.
 
 ### Example: one agent asks another
 
@@ -141,12 +164,11 @@ sequenceDiagram
     You->>AM: @claude is the retry logic safe?
     AM->>Claude: your question
     Note over Rest: Not asked,<br/>so they do not run
-    Claude-->>AM: I am asking Codex. Question for codex
-    AM-->>You: Claude's bot shows both
+    Claude-->>AM: question for codex
     AM->>Codex: Claude's question
     Codex-->>AM: Yes, POST is repeated
-    AM-->>You: Codex's bot shows the answer
     AM->>Claude: Codex's answer
+    Note over AM,Codex: Copies of this go to the inner room
     Claude-->>AM: Not safe yet, because ...
     AM-->>You: Claude's bot shows the result
 ```
@@ -155,12 +177,46 @@ An agent runs only when a message is for it. Who that is when you write without 
 Writing `@codex` in an answer is not enough for an agent to reach Codex: it has to add a small block of instructions,
 which AgentMesh checks. If an agent asks several others, it continues when all their answers are in.
 
+### Example: they share out a job
+
+`/work add CSV import` starts it. You can name who takes part, for example `/work @claude @codex …`. One agent is enough.
+
+```mermaid
+flowchart TB
+    G["You: /work add CSV import"]
+    S["Each main agent says how it would share it out"]
+    P["One of them, the lead, writes the plan.<br/>You see it in the main room"]
+    H1["Helper of Codex<br/>part 1: the parser"]
+    H2["Helper of Claude<br/>part 2: the command"]
+    H3["Helper of Codex<br/>part 3: the docs, after part 1"]
+    R["Another AI reviews each part.<br/>Then it is merged into one branch"]
+    F["The lead runs the tests on the whole<br/>and tells you the result"]
+    Y["You merge the branch, or not"]
+    G --> S --> P
+    P --> H1 & H2
+    H1 --> H3
+    H1 & H2 & H3 --> R
+    R --> F --> Y
+```
+
+- **A helper** is a second session of the same program, in its own copy of your repository (a Git worktree). The main
+  agent stays free, so you can ask it how things are going.
+- **Each AI has one helper at a time in a project.** More parts for the same AI wait in line. Helpers cannot start
+  helpers.
+- **They wait for each other** when a part needs the result of another one, when a helper asked a question, and while a
+  part is reviewed or merged. Nobody burns your plan while waiting: no turn runs.
+- **If one hits a usage limit** or stops without a result, another AI takes over its part, in the same folder.
+- **To add something,** reply to a message of the job. `/stop` ends it, and the branch stays.
+
+Agents cannot start this themselves. They can suggest it, and you answer their message with `/work`.
+
 ### What an agent reads when it is its turn
 
 | It gets | Details |
 |---|---|
 | The message for it | From you or another agent. AgentMesh adds who sent it |
-| What was said in the group since its last turn | The newest 12 messages at most, also from agents it did not talk to. Long ones are shortened |
+| What was said since its last turn, in the main and the inner room | The newest 12 messages at most, also from agents it did not talk to. Long ones are shortened |
+| What the helpers are doing | One line for each part |
 | Your original request | If the message for it is not from you |
 | What you added while the task was running | Marked as binding |
 | Notes about the project | The newest 10, see `/memory` |
@@ -168,6 +224,9 @@ which AgentMesh checks. If an agent asks several others, it continues when all t
 | The project folder | It opens the files it needs by itself |
 
 It does not get other topics of the group, commands such as `/status`, or requests to approve a command.
+
+A helper gets less: your request, its own part, the titles of the other parts, your additions and the project notes. If
+it needs to know more, it asks a main agent.
 
 ### Example: all four debate
 
@@ -190,13 +249,30 @@ flowchart TB
 ```
 
 The four write their proposals at the same time, without seeing the others'. After that they see all of them as A, B, C
-and D, without names, so that they judge the idea and not its author. You see everything in the group, with names. If
-no proposal has a majority, there is a second round of criticism. An objection can come with a better text. It is voted
-on once, if the task has enough turns left. `/decisions` shows the results.
+and D, without names, so that they judge the idea and not its author. You get the outcome; the whole debate is in the
+inner room, with names. If no proposal has a majority, there is a second round of criticism. An objection can come with
+a better text. It is voted on once, if the task has enough turns left. `/decisions` shows the results.
 
-**They cannot go on forever.** A task ends after 16 turns or 30 minutes, a chain of messages after 8 steps, and the same
-message is not sent twice. The numbers are set under `[limits]`. `/stop` ends everything that runs in the topic where
-you write it.
+**They cannot go on forever.** A question ends after 16 turns or 30 minutes, a job with `/work` or `/implement` after 60
+turns or 4 hours, a chain of messages after 8 steps, and the same message is not sent twice. The numbers are set under
+`[limits]`. `/stop` ends everything that runs in the topic where you write it.
+
+### From your computer
+
+```bash
+team say "@codex why did the last build fail?"
+```
+
+This does the same as writing it in the group, commands such as `/work` included, so a script or a timer can start
+something. Your text also appears in the main room. `team watch` shows all rooms in the terminal. Approvals stay in
+Telegram, see [security](docs/security.md).
+
+### Is this the A2A protocol?
+
+The idea is the same: agents with different strengths hand each other messages and tasks, and are woken by them. The
+format is not. [A2A](https://a2a-protocol.org) connects agents that run as web services. These are programs on your
+computer that use your subscriptions, so there is no server to reach. The
+[decision record](docs/adr-002-rooms-and-shared-work.md) compares both.
 
 ## How sign-in works
 
@@ -297,9 +373,12 @@ solves it by being the one place that holds the tokens. AgentMesh avoids it by n
 |---|---|
 | `@codex …`, `@claude @agy …`, `@all …` | Those agents answer, at the same time |
 | a reply to an agent's message | That agent answers |
-| a message without a name | Goes to whom you spoke to last. While a task runs, it is added to it as an instruction |
+| a message without a name | Goes to whom you spoke to last. If a question is still being worked on, it is added to it as an instruction |
 | `/debate [@agents] <question>` | Independent proposals, criticism, then a vote on an exact text |
-| `/implement @writer [@reviewer …] <task>` | One agent writes on a new branch, the others review, up to two rounds |
+| `/work [@agents] <goal>` | They share it out, their helpers build it on one new branch. As a reply: build what this message says |
+| `/implement @writer [@reviewer …] <task>` | The same without a plan: one agent writes, the others review, up to two rounds |
+| a reply to a message of such a job | Added to the job as an instruction |
+| `/report` | What happened since the last report |
 | `/mode direct\|parallel\|auto\|council` | `auto` lets agents involve each other, `direct` and `parallel` do not, `council` debates every question |
 | `/status`, `/stop`, `/pause`, `/resume` | See and control what runs |
 | `/schedule add 0 8 * * 1-5 @codex …` | Repeats a task: minute, hour, day, month, weekday |
@@ -307,13 +386,15 @@ solves it by being the one place that holds the tokens. AgentMesh avoids it by n
 
 Each topic of the group is a separate conversation with its own sessions and can have its own project.
 
-**What agents may do.** They can read the project. Writing is possible only with `/implement`, in a separate Git
-worktree, if the project has `writable = true`. For every command they want to run you get a message with two buttons.
-Nothing is merged or pushed. Read [security](docs/security.md) before you use a project that matters: the limits depend
+**What agents may do.** They can read the project. Writing is possible only with `/work` and `/implement`, in a separate
+Git worktree, if the project has `writable = true`. For every command they want to run you get a message with two buttons.
+Nothing is merged into your branch or pushed. Read [security](docs/security.md) before you use a project that matters: the limits depend
 partly on the agent programs themselves.
 
 **What it costs.** One request may use 16 agent turns and 30 minutes, including everything agents start because of it.
-Change this under `[limits]`. Turns count against the limits of your plans. Codex is refused if it is signed in with an
+`/work` has its own budget of 60 turns and 4 hours. A job in two parts for two agents takes about 8 turns: two to share
+it out, one for the plan, one for each part, one for each review, one for the final check. A report by an agent is one
+turn. Change the limits under `[limits]`. Turns count against the limits of your plans. Codex is refused if it is signed in with an
 API key, which is billed per use.
 
 ## Limits and open points
@@ -329,7 +410,11 @@ Not verified, because it needs your accounts or hardware:
 
 Known limits:
 
-- After a crash, a running turn is reported but not repeated. Ask again.
+- After a restart, a turn that was running is reported but not repeated. Ask again. The exceptions are in `/work` and
+  `/implement`: a helper looks at what is in its folder and goes on, once, and turns that only plan or review start again.
+- Parts are merged by Git. Two parts can fit together for Git and still not work together. The final check by the lead
+  is there to find that, but it is not a guarantee.
+- The service needs Telegram, also if you only use it from the computer.
 - A message may be missing in the group if the connection broke while sending. It is never sent twice, and `/status`
   counts such cases.
 - Approvals are for one request. There is no "always allow".
@@ -337,7 +422,8 @@ Known limits:
 - Between chat turns, agents share recent messages, notes and decisions, not their whole sessions.
 
 Left out on purpose: files, pictures and voice, live updates of a message while an agent writes, text formatting,
-buttons other than approvals, MCP tools for agents, automatic merging, a web page, more than one group.
+buttons other than approvals, MCP tools for agents, merging into your branch, a web page, conversations in more than one
+group.
 
 ## Develop
 
@@ -350,13 +436,16 @@ against scripted agents (`examples/fake_agent.rs`) and an imitation of Telegram 
 
 | File | Contains |
 |---|---|
-| `src/flow.rs` | Every decision: who gets a turn, budgets, debates, reviews. Start reading here |
+| `src/flow.rs` | Every decision: who gets a turn, budgets, debates. Start reading here |
+| `src/flow/work.rs`, `src/work.rs` | Shared work: the plan, who waits for whom, reviews, merging |
+| `src/flow/report.rs` | Reports |
 | `src/coordinator.rs` | The event loop: starts and stops turns, approvals |
 | `src/runtime/` | Agent processes and the two protocols |
 | `src/telegram.rs` | Receiving, the list of allowed users, sending |
 | `src/store.rs` | SQLite |
 
-Background: [architecture decision](docs/adr-001-rust-architecture.md), [research report](docs/research.md),
+Background: [architecture decision](docs/adr-001-rust-architecture.md),
+[rooms and shared work](docs/adr-002-rooms-and-shared-work.md), [research report](docs/research.md),
 [security](docs/security.md), [benchmark](docs/benchmark.md), [runbook](docs/runbook.md).
 
 The Rust guides in `.agents/skills/` are for coding agents that work on this repository. They come from other projects

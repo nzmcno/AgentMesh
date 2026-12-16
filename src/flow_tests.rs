@@ -1,22 +1,27 @@
 //! The plan's collaboration scenarios, with scripted agents and no I/O.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::store::in_memory;
+use crate::workspace::{Commit, Done, Job as GitJob, Worktree};
 
-const CHAT: i64 = -1001234567890;
+pub(super) const CHAT: i64 = -1001234567890;
 
-struct Sim {
-    c: Connection,
-    env: Env,
+pub(super) struct Sim {
+    pub(super) c: Connection,
+    pub(super) env: Env,
     next_id: i32,
-    turns: Vec<(String, Kind)>,
-    prompts: Vec<(String, Kind, String)>,
-    effects: Vec<Effect>,
+    pub(super) turns: Vec<(String, Kind)>,
+    pub(super) prompts: Vec<(String, Kind, String)>,
+    pub(super) effects: Vec<Effect>,
+    /// Branches whose next merge ends in a conflict.
+    pub(super) conflicts: BTreeSet<String>,
     _dir: tempfile::TempDir,
 }
 
 impl Sim {
-    fn new(extra: &str) -> Self {
+    pub(super) fn new(extra: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("demo")).unwrap();
         let agent = |name: &str| {
@@ -33,10 +38,19 @@ impl Sim {
             available: names.map(String::from).to_vec(),
             usernames: [("can_codex_bot".to_string(), "codex".to_string())].into(),
         };
-        Self { c: in_memory(), env, next_id: 1, turns: vec![], prompts: vec![], effects: vec![], _dir: dir }
+        Self {
+            c: in_memory(),
+            env,
+            next_id: 1,
+            turns: vec![],
+            prompts: vec![],
+            effects: vec![],
+            conflicts: BTreeSet::new(),
+            _dir: dir,
+        }
     }
 
-    fn flow<R>(&mut self, f: impl FnOnce(&mut Flow<'_>) -> Result<R>) -> R {
+    pub(super) fn flow<R>(&mut self, f: impl FnOnce(&mut Flow<'_>) -> Result<R>) -> R {
         let tx = self.c.unchecked_transaction().unwrap();
         let mut flow = Flow::new(&tx, &self.env);
         let out = f(&mut flow).unwrap();
@@ -45,7 +59,7 @@ impl Sim {
         out
     }
 
-    fn inbound(&mut self, text: &str) -> Inbound {
+    pub(super) fn inbound(&mut self, text: &str) -> Inbound {
         self.next_id += 1;
         Inbound {
             chat_id: CHAT,
@@ -57,26 +71,17 @@ impl Sim {
         }
     }
 
-    fn say(&mut self, text: &str) {
+    pub(super) fn say(&mut self, text: &str) {
         let m = self.inbound(text);
         self.flow(|f| f.owner_message(&m, ""));
     }
 
     /// Start the next waiting turn, if any.
-    fn start(&mut self) -> Option<(TurnInfo, Box<Job>)> {
+    pub(super) fn start(&mut self) -> Option<(TurnInfo, Box<Job>)> {
         loop {
-            let queue = store::startable_turns(&self.c).unwrap();
-            let first = queue.first()?.clone();
-            let batch: Vec<QueuedTurn> = queue
-                .into_iter()
-                .filter(|q| {
-                    q.delivery_id == first.delivery_id
-                        || q.agent == first.agent
-                            && q.message.root_id == first.message.root_id
-                            && q.message.kind.can_batch()
-                            && first.message.kind.can_batch()
-                })
-                .collect();
+            let queue = self.flow(|f| f.queue());
+            let (first, folder) = queue.first()?;
+            let batch = batch(&queue, first, folder);
             let info = TurnInfo::from_queue(&batch).unwrap();
             match self.flow(|f| f.prepare(&batch)) {
                 Prepared::Run(job) => {
@@ -86,45 +91,83 @@ impl Sim {
                     return Some((info, job));
                 }
                 Prepared::OutOfBudget(why) => self.flow(|f| f.out_of_budget(&info.root_id, why)),
+                Prepared::Refused(why) => self.flow(|f| f.turn_failed(&info, why, DeliveryState::Failed)),
                 Prepared::Gone => {}
             }
         }
     }
 
     /// Run until nobody has anything to do. `script` gives each agent's reply.
-    fn run(&mut self, mut script: impl FnMut(&str, Kind, &str) -> String) {
-        while let Some((info, job)) = self.start() {
+    pub(super) fn run(&mut self, mut script: impl FnMut(&str, Kind, &str) -> String) {
+        loop {
+            self.git();
+            let Some((info, job)) = self.start() else { return };
             let reply = script(&info.agent, info.trigger().kind, &job.prompt);
             self.flow(|f| f.turn_succeeded(&info, &reply));
             assert!(self.turns.len() < 500, "does not terminate");
         }
     }
 
-    fn posts(&self) -> Vec<(String, String)> {
-        let mut stmt = self
-            .c
-            .prepare(
-                "SELECT m.sender, m.body FROM deliveries d JOIN messages m ON m.id = d.message_id
-             WHERE d.channel = 'telegram' ORDER BY d.id",
-            )
-            .unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    /// Folder of a part, or of the shared branch, as the fake Git makes it.
+    pub(super) fn folder(&self, part: &str) -> PathBuf {
+        let root = self.c.query_row("SELECT id FROM tasks ORDER BY rowid DESC LIMIT 1", [], |r| r.get::<_, String>(0));
+        PathBuf::from(format!("/w/team/{}{part}", short(&root.unwrap())))
     }
 
-    fn posted(&self, needle: &str) -> bool {
+    /// Do what Git would do, until there is nothing left to do. Returns the jobs.
+    pub(super) fn git(&mut self) -> Vec<String> {
+        let mut done = vec![];
+        while let Some(i) = self.effects.iter().position(|e| matches!(e, Effect::Git { .. })) {
+            let Effect::Git { root, part, job } = self.effects.remove(i) else { unreachable!() };
+            let result = match *job {
+                GitJob::Create { branch, base, .. } => {
+                    done.push(format!("create {}", part.as_deref().unwrap_or("shared")));
+                    assert_eq!(base.is_some(), part.is_some(), "a part starts from the shared branch");
+                    let path = PathBuf::from(format!("/w/{branch}"));
+                    Done::Created(Worktree { path, branch, base: "b".repeat(40), owner_had_changes: true })
+                }
+                GitJob::Commit { .. } => {
+                    done.push(format!("commit {}", part.as_deref().unwrap()));
+                    Done::Committed(Commit { head: Some("c".repeat(40)), stat: " a.rs | 1 +".into() })
+                }
+                GitJob::Merge { part: tree, .. } => {
+                    done.push(format!("merge {}", part.as_deref().unwrap()));
+                    match self.conflicts.remove(&tree.branch) {
+                        true => Done::Conflict(vec!["a.rs".into()]),
+                        false => Done::Merged,
+                    }
+                }
+            };
+            self.flow(|f| f.git_done(&root, part.as_deref(), Ok(result)));
+        }
+        done
+    }
+
+    pub(super) fn posts(&self) -> Vec<(String, String)> {
+        self.posts_in("%")
+    }
+
+    pub(super) fn posts_in(&self, room: &str) -> Vec<(String, String)> {
+        let sql = "SELECT m.sender, m.body FROM deliveries d JOIN messages m ON m.id = d.message_id
+                   WHERE d.channel = 'telegram' AND d.room LIKE ?1 ORDER BY d.id";
+        let mut stmt = self.c.prepare(sql).unwrap();
+        stmt.query_map([room], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    pub(super) fn posted(&self, needle: &str) -> bool {
         self.posts().iter().any(|(_, body)| body.contains(needle))
     }
 
-    fn running(&self) -> usize {
+    pub(super) fn running(&self) -> usize {
         store::running_roots(&self.c, None).unwrap().len()
     }
 }
 
-fn act(text: &str, actions: &str) -> String {
+pub(super) fn act(text: &str, actions: &str) -> String {
     format!("{text}\n```team\n[{actions}]\n```")
 }
 
-fn vote(choice: &str, version: i64) -> String {
+pub(super) fn vote(choice: &str, version: i64) -> String {
     act(
         "My vote.",
         &format!(
@@ -427,27 +470,21 @@ fn a_restart_does_not_repeat_a_running_turn() {
     assert_eq!(s.running(), 0);
 }
 
-fn tree() -> Worktree {
-    Worktree { path: "/w/tree".into(), branch: "team/1".into(), base: "b".repeat(40), owner_had_changes: true }
-}
-
 #[test]
 fn implementation_is_reviewed_fixed_and_left_unmerged() {
     let mut s = Sim::new("");
     s.say("/implement @codex @opencode add a limit");
-    let Some(Effect::CreateWorktree { root, .. }) = s.effects.pop() else { panic!() };
-    s.flow(|f| f.worktree_ready(&root, Ok(tree())));
+    s.git();
     assert!(s.posted("Your uncommitted changes are not included"));
 
     for round in 1..=2 {
         let (info, job) = s.start().unwrap();
         assert_eq!((info.agent.as_str(), job.access), ("codex", Access::Write));
-        assert_eq!(job.workspace, PathBuf::from("/w/tree"));
+        assert_eq!(job.workspace, s.folder(""));
+        assert!(job.prompt.contains("add a limit") && !job.prompt.contains("/implement"));
         assert_eq!(job.prompt.contains("off by one"), round == 2);
         s.flow(|f| f.turn_succeeded(&info, "done, tests pass"));
-        assert!(matches!(s.effects.pop(), Some(Effect::Commit { .. })));
-        let commit = Commit { head: Some("c".repeat(40)), stat: " a.rs | 1 +".into() };
-        s.flow(|f| f.committed(&root, Ok(commit)));
+        s.git();
 
         let (info, job) = s.start().unwrap();
         assert_eq!((info.agent.as_str(), job.access), ("opencode", Access::ReadOnly));
@@ -456,8 +493,8 @@ fn implementation_is_reviewed_fixed_and_left_unmerged() {
         let action = format!(r#"{{"type":"review","verdict":"{verdict}","comments":"off by one"}}"#);
         s.flow(|f| f.turn_succeeded(&info, &act("Read it.", &action)));
     }
-    assert!(s.posted("approved by all reviewers"));
-    assert!(s.posted("Nothing was merged or pushed"));
+    assert!(s.posted("approved by opencode"));
+    assert!(s.posted("Nothing was merged into your branch or pushed"));
     assert_eq!(s.running(), 0);
 }
 
@@ -521,18 +558,18 @@ fn schedules_run_once_per_time_and_never_overlap() {
     assert_eq!(schedule(&s).prompt, "@codex summarise\nthe  issues");
 
     let first = schedule(&s).next_ms;
-    s.flow(|f| f.run_schedules(first - 1));
+    s.flow(|f| f.tick(first - 1));
     assert_eq!(s.running(), 0, "too early");
     // Three days late: one run makes up for all that were missed.
     let late = first + 3 * 86_400_000;
-    s.flow(|f| f.run_schedules(late));
-    s.flow(|f| f.run_schedules(late));
+    s.flow(|f| f.tick(late));
+    s.flow(|f| f.tick(late));
     assert_eq!(s.running(), 1);
     let next = schedule(&s).next_ms;
     assert!(next > late);
 
     // Still running when the next time comes.
-    s.flow(|f| f.run_schedules(next));
+    s.flow(|f| f.tick(next));
     assert!(s.posted("Schedule 1 skipped") && s.running() == 1);
     s.run(|_, _, prompt| {
         assert!(prompt.contains("summarise"));
@@ -543,10 +580,10 @@ fn schedules_run_once_per_time_and_never_overlap() {
     // Paused: nothing starts, and it is made up for afterwards.
     let next = schedule(&s).next_ms;
     s.say("/pause");
-    s.flow(|f| f.run_schedules(next));
+    s.flow(|f| f.tick(next));
     assert_eq!(s.running(), 0);
     s.say("/resume");
-    s.flow(|f| f.run_schedules(next));
+    s.flow(|f| f.tick(next));
     assert_eq!(s.running(), 1);
 
     s.say("/schedule remove 1");

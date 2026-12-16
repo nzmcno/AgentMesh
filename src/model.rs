@@ -56,9 +56,15 @@ text_enum!(
         Critique = "critique",
         VoteRequest = "vote_request",
         Vote = "vote",
+        SplitRequest = "split_request",
+        Split = "split",
+        PlanRequest = "plan_request",
+        Plan = "plan",
         Implement = "implement",
         ReviewRequest = "review_request",
         Review = "review",
+        ReportRequest = "report_request",
+        Report = "report",
         ApprovalRequest = "approval_request",
         Notice = "notice",
     }
@@ -93,6 +99,15 @@ impl Mode {
         matches!(self, Mode::Auto)
     }
 }
+
+text_enum!(
+    /// Where a message is shown: the owner's chat, or the one for what the
+    /// agents say to each other.
+    Room {
+        Main = "main",
+        Inner = "inner",
+    }
+);
 
 text_enum!(TaskState {
     Running = "running",
@@ -167,4 +182,9 @@ pub fn clip(s: &str, max: usize) -> String {
         None => s.to_owned(),
         Some((at, _)) => format!("{}…", &s[..at]),
     }
+}
+
+/// Names for people: `a, b` or `nobody`.
+pub fn list(names: &[String]) -> String {
+    if names.is_empty() { "nobody".into() } else { names.join(", ") }
 }

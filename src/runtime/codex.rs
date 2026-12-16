@@ -211,7 +211,7 @@ impl Codex {
             )
             .await?;
 
-        let mut deadline = Instant::now() + cx.turn_timeout;
+        let mut deadline = Instant::now() + cx.turn_timeout(turn.access);
         let (mut cancelling, mut interrupt_sent) = (false, false);
         loop {
             if let Some(end) = running.end.take() {
@@ -430,7 +430,10 @@ impl Running<'_> {
                 let turn = &params["turn"];
                 self.end = Some(match turn["status"].as_str() {
                     Some("completed") => Ok(()),
-                    Some("interrupted") => Err(TurnError::new(ErrorKind::Cancelled, "")),
+                    Some("interrupted") if self.turn.cancel.is_cancelled() => {
+                        Err(TurnError::new(ErrorKind::Cancelled, ""))
+                    }
+                    Some("interrupted") => Err(TurnError::new(ErrorKind::Agent, "it stopped by itself")),
                     _ => Err(turn_error(&turn["error"])),
                 });
             }

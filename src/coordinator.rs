@@ -4,21 +4,21 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::flow::{Effect, Env, Flow, Inbound, Prepared, TurnInfo, hex};
-use crate::model::{Access, ApprovalStatus, COORDINATOR, DeliveryState, Kind, clip, millis, new_id, now_ms};
+use crate::flow::{self, Effect, Env, Flow, Inbound, Prepared, TurnInfo, hex, is_aside};
+use crate::model::{Access, ApprovalStatus, COORDINATOR, DeliveryState, Kind, Room, clip, millis, new_id, now_ms};
 use crate::runtime::{
     ErrorKind, Operation, PermissionRequest, RuntimeEvent, Supervisor, Turn, TurnError, TurnId, WorkerKey,
 };
 use crate::store::{self, Approval, Message, QueuedTurn, Store};
-use crate::workspace::{self, Commit, Worktree};
+use crate::workspace::{self, Done, Job};
 
 /// Start attempts for a turn whose prompt has not been sent yet.
 const MAX_ATTEMPTS: i64 = 3;
@@ -151,10 +151,11 @@ struct PendingApproval {
     expires_ms: i64,
 }
 
-/// What a Git job returns.
-enum Internal {
-    Worktree { root: String, result: Result<Worktree, String> },
-    Commit { root: String, result: Result<Commit, String> },
+/// A finished Git job, and what it was for.
+struct GitResult {
+    root: String,
+    part: Option<String>,
+    result: Result<Done, String>,
 }
 
 pub struct Coordinator {
@@ -162,11 +163,13 @@ pub struct Coordinator {
     store: Store,
     supervisor: Supervisor,
     stop: StopSwitch,
-    /// Wakes the Telegram sender after new posts were stored.
-    outbox: Arc<Notify>,
+    /// Wakes the Telegram senders after new posts were stored.
+    outbox: watch::Sender<()>,
     direct: mpsc::Sender<Direct>,
     /// Git commands, which may take too long for the event loop.
-    jobs: JoinSet<Internal>,
+    jobs: JoinSet<GitResult>,
+    /// One at a time: the worktrees of a project share one repository.
+    git: Arc<tokio::sync::Mutex<()>>,
     runtime_events: mpsc::Receiver<RuntimeEvent>,
     turns: HashMap<TurnId, ActiveTurn>,
     approvals: HashMap<String, PendingApproval>,
@@ -179,7 +182,7 @@ impl Coordinator {
         env: Arc<Env>,
         store: Store,
         stop: StopSwitch,
-        outbox: Arc<Notify>,
+        outbox: watch::Sender<()>,
         direct: mpsc::Sender<Direct>,
     ) -> Self {
         let (events, runtime_events) = mpsc::channel(env.cfg.service.queue_capacity);
@@ -191,6 +194,7 @@ impl Coordinator {
             outbox,
             direct,
             jobs: JoinSet::new(),
+            git: Arc::default(),
             runtime_events,
             turns: HashMap::new(),
             approvals: HashMap::new(),
@@ -212,7 +216,7 @@ impl Coordinator {
                 biased;
                 () = shutdown.cancelled() => break Ok(()),
                 Some(event) = control.recv() => self.control(event).await,
-                Some(done) = self.jobs.join_next() => self.internal(done).await,
+                Some(done) = self.jobs.join_next() => self.git_done(done).await,
                 _ = tick.tick() => {
                     ticks += 1;
                     self.tick(ticks).await
@@ -269,7 +273,7 @@ impl Coordinator {
                 Ok((out, flow.effects))
             })
             .await?;
-        self.outbox.notify_one();
+        self.outbox.send_replace(());
         for effect in effects {
             self.apply(effect).await;
         }
@@ -287,18 +291,15 @@ impl Coordinator {
                     self.settle_approvals(ApprovalStatus::Cancelled, |p| p.turn == id).await;
                 }
             }
-            Effect::CreateWorktree { root, project } => {
-                let path = self.env.cfg.projects.get(&project).map(|p| p.path.clone()).unwrap_or_default();
-                let state_dir = self.env.cfg.service.state_dir.clone();
+            Effect::Git { root, part, job } => {
+                if let Job::Merge { part, .. } = &*job {
+                    self.supervisor.close_folder(&part.path); // gone after the merge
+                }
+                let git = self.git.clone();
                 self.jobs.spawn(async move {
-                    let result = workspace::create(&path, &state_dir, &project, &root).await;
-                    Internal::Worktree { root, result: result.map_err(|e| format!("{e:#}")) }
-                });
-            }
-            Effect::Commit { root, tree, author, subject } => {
-                self.jobs.spawn(async move {
-                    let result = workspace::commit(&tree, &author, &subject).await;
-                    Internal::Commit { root, result: result.map_err(|e| format!("{e:#}")) }
+                    let _turn = git.lock().await;
+                    let result = job.run().await.map_err(|e| format!("{e:#}"));
+                    GitResult { root, part, result }
                 });
             }
         }
@@ -327,11 +328,9 @@ impl Coordinator {
         }
     }
 
-    async fn internal(&mut self, done: Result<Internal, JoinError>) -> Result<()> {
-        match done.context("a Git job failed, this is a bug")? {
-            Internal::Worktree { root, result } => self.flow(move |f| f.worktree_ready(&root, result)).await,
-            Internal::Commit { root, result } => self.flow(move |f| f.committed(&root, result)).await,
-        }
+    async fn git_done(&mut self, done: Result<GitResult, JoinError>) -> Result<()> {
+        let GitResult { root, part, result } = done.context("a Git job failed, this is a bug")?;
+        self.flow(move |f| f.git_done(&root, part.as_deref(), result)).await
     }
 
     async fn tick(&mut self, ticks: u64) -> Result<()> {
@@ -345,14 +344,14 @@ impl Coordinator {
                 tracing::info!(deleted, "removed old messages");
             }
         }
+        let live = self.live();
+        self.flow(move |f| f.read_inbox(&live)).await?;
         if ticks.is_multiple_of(5) {
-            self.flow(move |f| {
-                f.expire_tasks()?;
-                f.run_schedules(now)
-            })
-            .await?;
+            self.flow(move |f| f.tick(now)).await?;
             let waiting: HashSet<TurnId> = self.approvals.values().map(|p| p.turn).collect();
-            for (id, turn) in self.turns.iter().filter(|(id, _)| !waiting.contains(id)) {
+            // Helpers work for an hour; the main agents are the ones you talk to.
+            let talking = |t: &ActiveTurn| !is_aside(t.info.trigger());
+            for (id, turn) in self.turns.iter().filter(|(id, t)| !waiting.contains(id) && talking(t)) {
                 let Some((chat_id, topic)) = turn.info.conversation.rsplit_once(':') else { continue };
                 let (Ok(chat_id), Ok(topic)) = (chat_id.parse(), topic.parse::<i32>()) else { continue };
                 tracing::trace!(turn = id, "still working");
@@ -373,7 +372,7 @@ impl Coordinator {
             .map(|(id, t)| {
                 let waiting = self.approvals.values().any(|p| p.turn == *id);
                 let what = if waiting { "waits for your approval" } else { t.progress.as_str() };
-                format!("{}: {}s {what}", t.info.agent, t.started.elapsed().as_secs())
+                format!("{}: {}s {what}", t.info.label(), t.started.elapsed().as_secs())
             })
             .collect();
         lines.sort();
@@ -389,25 +388,7 @@ impl Coordinator {
             return Ok(());
         }
         let env = self.env.clone();
-        let queue: Vec<(QueuedTurn, PathBuf)> = self
-            .store
-            .tx(move |c| {
-                let flow = Flow::new(c, &env);
-                let mut folders: HashMap<String, PathBuf> = HashMap::new();
-                let mut out = vec![];
-                for turn in store::startable_turns(c)? {
-                    let Some(root) = &turn.message.root_id else { continue };
-                    if !folders.contains_key(root) {
-                        let Some(task) = store::task(c, root)? else { continue };
-                        folders.insert(root.clone(), flow.workspace(&task)?);
-                    }
-                    let folder = folders[root].clone();
-                    out.push((turn, folder));
-                }
-                Ok(out)
-            })
-            .await?;
-
+        let queue = self.store.tx(move |c| Flow::new(c, &env).queue()).await?;
         let mut taken: HashSet<i64> = HashSet::new();
         for (first, workspace) in &queue {
             if taken.contains(&first.delivery_id) || self.stop.is_halted(&first.message.conversation_id) {
@@ -418,22 +399,10 @@ impl Coordinator {
                 agent: first.agent.clone(),
                 workspace: workspace.clone(),
             };
-            if !self.supervisor.has_room(&key) {
+            if !self.supervisor.has_room(&key, is_aside(&first.message)) {
                 continue;
             }
-            // Questions and answers that piled up for a busy agent share a turn.
-            let batch: Vec<QueuedTurn> = queue
-                .iter()
-                .map(|(turn, _)| turn)
-                .filter(|t| {
-                    t.delivery_id == first.delivery_id
-                        || t.agent == first.agent
-                            && t.message.root_id == first.message.root_id
-                            && t.message.kind.can_batch()
-                            && first.message.kind.can_batch()
-                })
-                .cloned()
-                .collect();
+            let batch = flow::batch(&queue, first, workspace);
             taken.extend(batch.iter().map(|t| t.delivery_id));
             self.start(key, batch).await?;
         }
@@ -446,6 +415,9 @@ impl Coordinator {
         let job = match self.flow(move |f| f.prepare(&batch)).await? {
             Prepared::Run(job) => job,
             Prepared::Gone => return Ok(()),
+            Prepared::Refused(why) => {
+                return self.flow(move |f| f.turn_failed(&info, why, DeliveryState::Failed)).await;
+            }
             Prepared::OutOfBudget(why) => {
                 let root = info.root_id;
                 return self.flow(move |f| f.out_of_budget(&root, why)).await;
@@ -489,6 +461,7 @@ impl Coordinator {
                 let WorkerKey { conversation, agent, workspace } = active.key.clone();
                 let lost = fresh && active.had_session;
                 let root = active.info.root_id.clone();
+                let label = active.info.label();
                 self.flow(move |f| {
                     store::save_session(
                         f.connection(),
@@ -499,9 +472,9 @@ impl Coordinator {
                     )?;
                     if lost {
                         let text = format!(
-                            "{agent} could not continue its earlier session and got a summary of the chat instead."
+                            "{label} could not continue its earlier session and got a summary of the chat instead."
                         );
-                        f.notice(&conversation, Some(&root), text)?;
+                        f.aside(&conversation, Some(&root), text)?;
                     }
                     Ok(())
                 })
@@ -571,8 +544,12 @@ impl Coordinator {
         let Some(active) = self.turns.get(&turn).filter(|t| !t.cancel.is_cancelled()) else {
             return Ok(()); // dropping `reply` refuses
         };
-        let agent = active.info.agent.clone();
-        let verdict = judge(active.access, &active.key.workspace, &request);
+        let agent = active.info.label();
+        let verdict = match judge(active.access, &active.key.workspace, &request) {
+            // Nobody reads the reports room, and a report is not worth waking you.
+            Verdict::Ask if active.info.trigger().kind == Kind::ReportRequest => Verdict::Refuse,
+            verdict => verdict,
+        };
         tracing::info!(turn, %agent, operation = ?request.operation, ?verdict, "permission requested");
         let too_long = request.summary.chars().count() > MAX_APPROVAL_TEXT;
         match verdict {
@@ -620,7 +597,7 @@ impl Coordinator {
             store::insert_message(f.connection(), &m, None)?;
             store::insert_approval(f.connection(), &approval)?;
             // Button presses only reach the bot that posted them.
-            store::queue_post(f.connection(), &m.id, &receiver)
+            store::queue_post(f.connection(), &m.id, &receiver, Room::Main)
         })
         .await?;
         self.approvals.insert(id, pending);
@@ -778,7 +755,7 @@ mod tests {
         let store = Store::open(&dir.path().join("team.db")).unwrap();
         let (direct, _calls) = mpsc::channel(8);
         let mut coordinator =
-            Coordinator::new(Arc::new(env), store, StopSwitch::default(), Arc::new(Notify::new()), direct);
+            Coordinator::new(Arc::new(env), store, StopSwitch::default(), watch::channel(()).0, direct);
 
         let ask = Inbound {
             chat_id: -1_001_234_567_890,
@@ -795,7 +772,7 @@ mod tests {
 
         coordinator.runtime(RuntimeEvent::Stopped { worker: 1 }).await.unwrap();
         assert_eq!((coordinator.turns.len(), coordinator.supervisor.live()), (0, 0));
-        let told = coordinator.store.tx(|c| Ok(store::next_post(c, &[])?.map(|p| p.body))).await.unwrap();
+        let told = coordinator.store.tx(|c| Ok(store::next_post(c, Room::Main, &[])?.map(|p| p.body))).await.unwrap();
         assert!(told.is_some_and(|text| text.contains("internal error")));
     }
 

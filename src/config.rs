@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::model::{COORDINATOR, Mode, OWNER};
+use crate::scheduler::Cron;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +35,8 @@ pub struct Service {
     pub idle_timeout_secs: u64,
     pub start_timeout_secs: u64,
     pub turn_timeout_secs: u64,
+    /// For turns that change files, which include building and testing.
+    pub write_timeout_secs: u64,
     pub cancel_grace_secs: u64,
     pub approval_timeout_secs: u64,
     /// Time zone of schedules, as an IANA name.
@@ -55,6 +58,7 @@ impl Default for Service {
             idle_timeout_secs: 300,
             start_timeout_secs: 60,
             turn_timeout_secs: 900,
+            write_timeout_secs: 3_600,
             cancel_grace_secs: 10,
             approval_timeout_secs: 600,
             timezone: "Europe/London".into(),
@@ -75,6 +79,47 @@ pub struct Telegram {
     pub poll_all: bool,
     /// Only for tests or a self-hosted Bot API server.
     pub api_url: Option<String>,
+    /// Shows what the agents say to each other. Without it that is in the main
+    /// chat as well.
+    pub inner: Option<Place>,
+    pub reports: Option<Reports>,
+}
+
+/// A chat, channel or topic that is only written to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub chat_id: i64,
+    pub topic_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reports {
+    pub chat_id: i64,
+    pub topic_id: Option<i32>,
+    /// Minute, hour, day, month, weekday, in the time zone of the service.
+    #[serde(default = "every_four_hours")]
+    pub schedule: String,
+    /// Who writes them. Without it a report is a plain list and costs no turn.
+    pub agent: Option<String>,
+}
+
+fn every_four_hours() -> String {
+    "0 */4 * * *".into()
+}
+
+impl Reports {
+    pub fn place(&self) -> Place {
+        Place { chat_id: self.chat_id, topic_id: self.topic_id }
+    }
+}
+
+impl Telegram {
+    /// Whether this place only shows things, so that nothing is read from it.
+    pub fn is_display(&self, place: Place) -> bool {
+        self.inner == Some(place) || self.reports.as_ref().is_some_and(|r| r.place() == place)
+    }
 }
 
 /// Budget of one owner request, shared by everything that follows from it.
@@ -88,6 +133,11 @@ pub struct Limits {
     /// Rounds before voting, counting the independent proposals as the first.
     pub council_rounds: i64,
     pub review_rounds: i64,
+    /// Budget of `/work` and `/implement`, instead of the two above.
+    pub work_turns: i64,
+    pub work_minutes: i64,
+    /// Parts one piece of work may be divided into.
+    pub max_parts: usize,
 }
 
 impl Default for Limits {
@@ -99,6 +149,9 @@ impl Default for Limits {
             max_delegations: 6,
             council_rounds: 3,
             review_rounds: 2,
+            work_turns: 60,
+            work_minutes: 240,
+            max_parts: 6,
         }
     }
 }
@@ -121,6 +174,10 @@ pub struct Agent {
     pub args: Vec<String>,
     pub protocol: Protocol,
     pub bot_token_env: String,
+    /// What it is good at, in a few words. The others see this when they share
+    /// out work.
+    #[serde(default)]
+    pub about: String,
     /// Extra variables to copy from our environment, by name.
     #[serde(default)]
     pub env_pass: Vec<String>,
@@ -148,7 +205,7 @@ fn yes() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub path: PathBuf,
-    /// Allow `/implement` here. Work happens in a separate Git worktree.
+    /// Allow `/work` and `/implement` here. Work happens in a separate Git worktree.
     #[serde(default)]
     pub writable: bool,
     /// Forum topic this project belongs to, if the group uses topics.
@@ -205,7 +262,10 @@ impl Config {
         ] {
             ensure!(value >= 1, "service.{name} must be at least 1");
         }
-        ensure!(s.start_timeout_secs >= 1 && s.turn_timeout_secs >= 1, "timeouts must be at least 1s");
+        ensure!(
+            s.start_timeout_secs >= 1 && s.turn_timeout_secs >= 1 && s.write_timeout_secs >= 1,
+            "timeouts must be at least 1s"
+        );
 
         s.time_zone()?;
 
@@ -213,6 +273,7 @@ impl Config {
         ensure!(l.max_turns >= 1 && l.max_minutes >= 1 && l.max_generation >= 1, "limits must be at least 1");
         ensure!(l.council_rounds >= 2, "limits.council_rounds must be at least 2 (proposals + critique)");
         ensure!(l.review_rounds >= 1 && l.max_delegations >= 0, "invalid review or delegation limit");
+        ensure!(l.work_turns >= 1 && l.work_minutes >= 1 && l.max_parts >= 1, "work limits must be at least 1");
 
         let t = &self.telegram;
         ensure!(t.chat_id <= -1_000_000_000_000, "telegram.chat_id must be a supergroup id (it starts with -100)");
@@ -222,6 +283,7 @@ impl Config {
             "telegram.receiver {:?} is not one of the configured agents",
             t.receiver
         );
+        self.validate_rooms()?;
 
         let token_vars: Vec<&str> = self.agents.values().map(|a| a.bot_token_env.as_str()).collect();
         for (name, agent) in &self.agents {
@@ -274,6 +336,33 @@ impl Config {
         Ok(())
     }
 
+    fn validate_rooms(&self) -> Result<()> {
+        let t = &self.telegram;
+        let reports = t.reports.as_ref().map(|r| ("reports", r.place()));
+        for (name, place) in t.inner.map(|p| ("inner", p)).into_iter().chain(reports) {
+            ensure!(
+                place.chat_id <= -1_000_000_000_000,
+                "telegram.{name}.chat_id must be the id of a supergroup or channel (it starts with -100)"
+            );
+            let main = place.chat_id == t.chat_id;
+            ensure!(
+                !main || place.topic_id.is_some(),
+                "telegram.{name} is the main chat; give it its own chat or topic"
+            );
+            ensure!(
+                !main || self.projects.values().all(|p| p.topic_id != place.topic_id),
+                "telegram.{name}: this topic belongs to a project"
+            );
+        }
+        if let Some(r) = &t.reports {
+            Cron::parse(&r.schedule).context("telegram.reports.schedule")?;
+            if let Some(agent) = &r.agent {
+                ensure!(self.agents.contains_key(agent), "telegram.reports.agent {agent:?} is not configured");
+            }
+        }
+        Ok(())
+    }
+
     /// Agents that are enabled and installed.
     pub fn available_agents(&self) -> Vec<String> {
         let usable = |a: &Agent| a.enabled && resolve_command(&a.command).is_some();
@@ -309,9 +398,6 @@ impl Service {
 
     pub fn start_timeout(&self) -> Duration {
         Duration::from_secs(self.start_timeout_secs)
-    }
-    pub fn turn_timeout(&self) -> Duration {
-        Duration::from_secs(self.turn_timeout_secs)
     }
     pub fn cancel_grace(&self) -> Duration {
         Duration::from_secs(self.cancel_grace_secs)
@@ -381,6 +467,31 @@ mod tests {
         std::fs::create_dir(dir.path().join("demo")).unwrap();
         let cfg = Config::parse(&text, dir.path()).unwrap();
         assert_eq!(cfg.agents.len(), 4);
+    }
+
+    #[test]
+    fn rooms_have_to_be_places_of_their_own() {
+        let check = |rooms: &str| parse(&format!("about = \"reviews\"\n{rooms}"), CHAT);
+        let cfg = check("[telegram.inner]\nchat_id = -1009\n").expect_err("not a supergroup");
+        assert!(format!("{cfg:#}").contains("telegram.inner.chat_id"));
+
+        let cfg = check(&format!(
+            "[telegram.inner]\nchat_id = {CHAT}\ntopic_id = 4\n[telegram.reports]\nchat_id = -1009999999999\n"
+        ))
+        .unwrap();
+        let reports = cfg.telegram.reports.as_ref().unwrap();
+        assert_eq!((reports.schedule.as_str(), reports.agent.as_deref()), ("0 */4 * * *", None));
+        assert!(cfg.telegram.is_display(Place { chat_id: CHAT.parse().unwrap(), topic_id: Some(4) }));
+        assert!(!cfg.telegram.is_display(Place { chat_id: CHAT.parse().unwrap(), topic_id: None }));
+
+        for (rooms, want) in [
+            (format!("[telegram.inner]\nchat_id = {CHAT}\n"), "is the main chat"),
+            ("[telegram.reports]\nchat_id = -1009999999999\nschedule = \"daily\"\n".into(), "schedule"),
+            ("[telegram.reports]\nchat_id = -1009999999999\nagent = \"gpt\"\n".into(), "not configured"),
+        ] {
+            let error = format!("{:#}", check(&rooms).unwrap_err());
+            assert!(error.contains(want), "{rooms}: {error}");
+        }
     }
 
     #[test]
