@@ -1,0 +1,28 @@
+# See docs/runbook.md. Not tested on a Linux machine yet.
+[Unit]
+Description=ClawMesh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=clawmesh
+EnvironmentFile=/etc/clawmesh/tokens.env
+# Where the agent programs are installed.
+Environment=PATH=/var/lib/clawmesh/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/clawmesh --config /etc/clawmesh/config.toml run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+# Ends everything the agents started, also what left their process group.
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=true
+# The state, and the projects. Git writes worktree data into a project's .git.
+ReadWritePaths=/var/lib/clawmesh /srv/projects
+MemoryHigh=2G
+
+[Install]
+WantedBy=multi-user.target

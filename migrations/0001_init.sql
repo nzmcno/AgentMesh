@@ -1,156 +1,256 @@
--- One chat or forum topic. Projects themselves live in the config file.
-CREATE TABLE conversations (
-  id          TEXT PRIMARY KEY,
-  chat_id     INTEGER NOT NULL,
-  topic_id    INTEGER,
-  project     TEXT NOT NULL,
-  mode        TEXT NOT NULL,
-  -- Agents the owner spoke to last; used when a message names nobody.
-  last_agents TEXT NOT NULL DEFAULT '[]',
-  -- Messages up to here are not shared as context any more (set by /new).
-  context_from INTEGER NOT NULL DEFAULT 0
+-- ClawMesh state. SQLite is the only place where the state of a job lives.
+
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 ) STRICT;
 
--- Session ids owned by the agent runtimes.
+CREATE TABLE projects (
+    id         TEXT PRIMARY KEY,
+    path       TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE jobs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project       TEXT REFERENCES projects (id),
+    chat_id       INTEGER NOT NULL,
+    thread_id     INTEGER,
+    topic         TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (topic IN ('pending', 'unknown', 'open', 'closed', 'lost')),
+    title         TEXT NOT NULL,
+    brief         TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    completion    TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    stage         TEXT NOT NULL,
+    outcome       TEXT,
+    reason        TEXT,              -- why it is blocked, failed or paused
+    resume_state  TEXT,              -- where /resume goes back to
+    version       INTEGER NOT NULL DEFAULT 1,
+    lead          TEXT,
+    lead_epoch    INTEGER NOT NULL DEFAULT 0,
+    next_lead     TEXT,              -- asked for with /lead, taken at the next safe moment
+    plan_rev      INTEGER NOT NULL DEFAULT 0,
+    plan_wanted   INTEGER NOT NULL DEFAULT 1,
+    plan_rounds   INTEGER NOT NULL DEFAULT 1,
+    replan        TEXT,              -- why a new plan is wanted; empty: the owner will say
+    rework        TEXT,              -- what else has to change in the code; empty: the same
+    work_round    INTEGER NOT NULL DEFAULT 0,
+    head_round    INTEGER NOT NULL DEFAULT 0, -- in which the last commit was made
+    repairs       INTEGER NOT NULL DEFAULT 0,
+    base_sha      TEXT,
+    head_sha      TEXT,
+    work_dir      TEXT,
+    left_by       INTEGER,           -- the task whose changes are not committed yet
+    view_sha      TEXT,              -- what the read-only worktree shows
+    pr_number     INTEGER,
+    pr_url        TEXT,
+    pushed_sha    TEXT,
+    ci            TEXT,              -- last result for pushed_sha: passed or failed
+    merge_sha     TEXT,
+    turns         INTEGER NOT NULL DEFAULT 0,
+    turn_limit    INTEGER NOT NULL,
+    last_turn_ms  INTEGER NOT NULL DEFAULT 0,
+    created_ms    INTEGER NOT NULL,
+    updated_ms    INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX jobs_by_topic ON jobs (chat_id, thread_id) WHERE thread_id IS NOT NULL;
+
+-- Every Telegram update that was handled, so that it is handled once.
+CREATE TABLE ingress (
+    bot_id      INTEGER NOT NULL,
+    update_id   INTEGER NOT NULL,
+    message_id  INTEGER,
+    job         INTEGER REFERENCES jobs (id) ON DELETE SET NULL,
+    disposition TEXT NOT NULL,
+    received_ms INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, update_id)
+) STRICT, WITHOUT ROWID;
+
+-- What was written on the computer with `clawmesh say`.
+CREATE TABLE local_input (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    job        INTEGER,
+    text       TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE sessions (
-  conversation_id TEXT NOT NULL REFERENCES conversations(id),
-  agent           TEXT NOT NULL,
-  workspace       TEXT NOT NULL,
-  native_id       TEXT NOT NULL,
-  -- Last shared message this session has been told about.
-  seen_seq        INTEGER NOT NULL DEFAULT 0,
-  updated_ms      INTEGER NOT NULL,
-  PRIMARY KEY (conversation_id, agent, workspace)
-) STRICT;
+    job        INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    agent      TEXT NOT NULL,
+    lane       TEXT NOT NULL,
+    native_id  TEXT NOT NULL,
+    workspace  TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (job, agent, lane)
+) STRICT, WITHOUT ROWID;
 
--- A root task is one owner request (id = root_id) and carries the budget.
--- Delegated tasks point to it and have no budget of their own.
 CREATE TABLE tasks (
-  id              TEXT PRIMARY KEY,
-  root_id         TEXT NOT NULL,
-  parent_id       TEXT,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id),
-  project         TEXT NOT NULL,
-  mode            TEXT NOT NULL,
-  creator         TEXT NOT NULL,
-  assignee        TEXT,
-  state           TEXT NOT NULL CHECK (state IN ('running','completed','failed','cancelled')),
-  description     TEXT NOT NULL,
-  max_turns       INTEGER NOT NULL DEFAULT 0,
-  turns_used      INTEGER NOT NULL DEFAULT 0,
-  deadline_ms     INTEGER NOT NULL DEFAULT 0,
-  -- Council or implementation progress, and constraints added by the owner.
-  data            TEXT NOT NULL DEFAULT '{}',
-  result          TEXT,
-  created_ms      INTEGER NOT NULL,
-  updated_ms      INTEGER NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job           INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    parent        INTEGER REFERENCES tasks (id) ON DELETE CASCADE,
+    origin        TEXT NOT NULL CHECK (origin IN ('workflow', 'agent', 'owner')),
+    key           TEXT NOT NULL,     -- idempotency key
+    role          TEXT NOT NULL,
+    agent         TEXT NOT NULL,
+    access        TEXT NOT NULL,
+    stage         TEXT NOT NULL,
+    epoch         INTEGER NOT NULL,  -- of the lead that it was made under
+    revision      TEXT NOT NULL,     -- plan:v2, or a commit: what it works on
+    depth         INTEGER NOT NULL DEFAULT 0,
+    instructions  TEXT NOT NULL,
+    criteria      TEXT NOT NULL DEFAULT '[]',
+    inputs        TEXT NOT NULL DEFAULT '[]',
+    state         TEXT NOT NULL,
+    turns         INTEGER NOT NULL DEFAULT 0,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    nudged        INTEGER NOT NULL DEFAULT 0,
+    not_before_ms INTEGER NOT NULL DEFAULT 0,
+    contract      TEXT,              -- hash of the role instructions it ran with
+    report        TEXT,              -- checked result, as JSON
+    reply         TEXT,              -- last text, for people and other agents
+    error         TEXT,
+    created_ms    INTEGER NOT NULL,
+    updated_ms    INTEGER NOT NULL,
+    UNIQUE (job, key)
 ) STRICT;
-CREATE INDEX tasks_by_root ON tasks(root_id);
-CREATE INDEX tasks_running ON tasks(conversation_id) WHERE state = 'running';
+CREATE INDEX tasks_by_state ON tasks (state, job);
+
+-- Agents that had a turn in which they could change files. They cannot review
+-- the result, also if somebody else finished it.
+CREATE TABLE authors (
+    job   INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    agent TEXT NOT NULL,
+    PRIMARY KEY (job, agent)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE task_needs (
+    task  INTEGER NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    needs INTEGER NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    PRIMARY KEY (task, needs)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE messages (
-  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
-  id              TEXT NOT NULL UNIQUE,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id),
-  root_id         TEXT,
-  -- What it is about: a delegated task's id, or 'D3 v2' for a vote.
-  subject         TEXT,
-  parent_id       TEXT,
-  sender          TEXT NOT NULL,
-  recipients      TEXT NOT NULL DEFAULT '[]',
-  kind            TEXT NOT NULL,
-  body            TEXT NOT NULL,
-  generation      INTEGER NOT NULL DEFAULT 0,
-  -- Telegram updates and repeated agent messages collapse on this.
-  dedupe_key      TEXT UNIQUE,
-  created_ms      INTEGER NOT NULL
-) STRICT;
-CREATE INDEX messages_by_conversation ON messages(conversation_id, seq);
-
--- Work queue and outbox in one: channel 'agent' starts a turn for recipient,
--- channel 'telegram' posts through recipient's bot.
-CREATE TABLE deliveries (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  message_id    TEXT NOT NULL REFERENCES messages(id),
-  channel       TEXT NOT NULL CHECK (channel IN ('agent','telegram')),
-  recipient     TEXT NOT NULL,
-  state         TEXT NOT NULL DEFAULT 'queued' CHECK (state IN
-                  ('queued','active','done','failed','cancelled','interrupted','uncertain')),
-  attempts      INTEGER NOT NULL DEFAULT 0,
-  not_before_ms INTEGER NOT NULL DEFAULT 0,
-  error         TEXT,
-  updated_ms    INTEGER NOT NULL,
-  UNIQUE (message_id, channel, recipient)
-) STRICT;
-CREATE INDEX deliveries_open ON deliveries(channel, state, id) WHERE state IN ('queued','active');
-
--- Which of our messages a Telegram message id stands for.
-CREATE TABLE telegram_posts (
-  chat_id       INTEGER NOT NULL,
-  tg_message_id INTEGER NOT NULL,
-  message_id    TEXT NOT NULL REFERENCES messages(id),
-  PRIMARY KEY (chat_id, tg_message_id)
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    job        INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    source     TEXT NOT NULL,        -- an agent, 'owner' or 'controller'
+    target     TEXT NOT NULL,        -- an agent, or 'lead' whoever that is
+    task       INTEGER REFERENCES tasks (id) ON DELETE SET NULL,
+    key        TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    read_by    INTEGER REFERENCES tasks (id) ON DELETE SET NULL,
+    read_ms    INTEGER,
+    created_ms INTEGER NOT NULL,
+    UNIQUE (job, key)
 ) STRICT;
 
--- A changed proposal is a new version, so votes can never carry over.
-CREATE TABLE decisions (
-  id              TEXT NOT NULL,
-  version         INTEGER NOT NULL,
-  root_id         TEXT NOT NULL,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id),
-  project         TEXT NOT NULL,
-  proposer        TEXT NOT NULL,
-  proposal        TEXT NOT NULL,
-  rationale       TEXT NOT NULL DEFAULT '',
-  voters          TEXT NOT NULL,
-  votes           TEXT NOT NULL DEFAULT '{}',
-  status          TEXT NOT NULL CHECK (status IN ('voting','approved','unresolved','superseded')),
-  created_ms      INTEGER NOT NULL,
-  updated_ms      INTEGER NOT NULL,
-  PRIMARY KEY (id, version)
-) STRICT;
-
-CREATE TABLE memory (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  project    TEXT NOT NULL,
-  author     TEXT NOT NULL,
-  note       TEXT NOT NULL,
-  message_id TEXT,
-  created_ms INTEGER NOT NULL,
-  UNIQUE (project, note)
+CREATE TABLE artifacts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job         INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,       -- see src/storage/records.rs
+    revision    INTEGER NOT NULL,
+    subject     TEXT NOT NULL,       -- what it is about: plan:v2 or a commit
+    hash        TEXT NOT NULL,
+    creator     TEXT NOT NULL,
+    task        INTEGER REFERENCES tasks (id) ON DELETE SET NULL,
+    independent INTEGER NOT NULL DEFAULT 1,
+    body        TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    UNIQUE (job, kind, revision)
 ) STRICT;
 
 CREATE TABLE approvals (
-  id          TEXT PRIMARY KEY,
-  root_id     TEXT NOT NULL,
-  message_id  TEXT NOT NULL UNIQUE REFERENCES messages(id),
-  agent       TEXT NOT NULL,
-  -- SHA-256 of the exact request; the button carries its first characters.
-  action_hash TEXT NOT NULL,
-  status      TEXT NOT NULL CHECK (status IN ('pending','approved','denied','expired','cancelled')),
-  expires_ms  INTEGER NOT NULL,
-  decided_by  INTEGER,
-  updated_ms  INTEGER NOT NULL
+    id          TEXT PRIMARY KEY,    -- opaque, used in the buttons
+    job         INTEGER REFERENCES jobs (id) ON DELETE CASCADE,
+    chat_id     INTEGER NOT NULL,
+    thread_id   INTEGER,
+    gate        TEXT NOT NULL,
+    stage       TEXT,
+    target      TEXT NOT NULL,       -- what exactly is approved, as JSON
+    hash        TEXT NOT NULL,       -- of the target
+    state       TEXT NOT NULL,
+    choice      TEXT,
+    decided_by  INTEGER,
+    expires_ms  INTEGER NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    decided_ms  INTEGER
 ) STRICT;
+CREATE INDEX approvals_open ON approvals (job, gate) WHERE state = 'pending';
 
--- Each run is an ordinary task. next_ms moves on in the transaction that starts
--- the run, so no run can start twice.
-CREATE TABLE schedules (
-  id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id),
-  cron            TEXT NOT NULL,
-  prompt          TEXT NOT NULL,
-  next_ms         INTEGER NOT NULL,
-  last_root       TEXT,
-  created_ms      INTEGER NOT NULL
+CREATE TABLE checks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job         INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    sha         TEXT NOT NULL,
+    argv        TEXT NOT NULL,
+    result      TEXT NOT NULL CHECK (result IN ('passed', 'failed', 'timeout', 'error')),
+    exit_code   INTEGER,
+    output_file TEXT,
+    tail        TEXT NOT NULL,
+    started_ms  INTEGER NOT NULL,
+    ended_ms    INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX checks_by_sha ON checks (job, sha, name);
 
-CREATE TABLE telegram_offsets (
-  bot         TEXT PRIMARY KEY,
-  next_offset INTEGER NOT NULL
+-- Things done outside this database: intent first, outcome afterwards.
+CREATE TABLE actions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job           INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    target        TEXT NOT NULL,     -- kind and exact target, as JSON
+    state         TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed')),
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    not_before_ms INTEGER NOT NULL DEFAULT 0,
+    result        TEXT,
+    created_ms    INTEGER NOT NULL,
+    updated_ms    INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX actions_open ON actions (job) WHERE state IN ('queued', 'running');
 
-CREATE TABLE settings (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
+CREATE TABLE events (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    job    INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    at_ms  INTEGER NOT NULL,
+    kind   TEXT NOT NULL,
+    detail TEXT NOT NULL
 ) STRICT;
+CREATE INDEX events_by_job ON events (job, seq);
+
+CREATE TABLE outbox (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    job        INTEGER REFERENCES jobs (id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('message', 'create_topic', 'close_topic', 'reopen_topic')),
+    chat_id    INTEGER NOT NULL,
+    -- NULL: the topic of the job. 0: General.
+    thread_id  INTEGER,
+    body       TEXT NOT NULL,
+    buttons    TEXT NOT NULL DEFAULT '[]',
+    silent     INTEGER NOT NULL DEFAULT 0,
+    state      TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'sent', 'refused', 'uncertain', 'held')),
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    next_ms    INTEGER NOT NULL DEFAULT 0,
+    message_id INTEGER,
+    error      TEXT,
+    created_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX outbox_open ON outbox (state, id) WHERE state IN ('queued', 'held');
+
+-- Skill text as it was when a job first used it.
+CREATE TABLE job_skills (
+    job    INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    name   TEXT NOT NULL,
+    source TEXT NOT NULL,
+    hash   TEXT NOT NULL,
+    body   TEXT NOT NULL,
+    PRIMARY KEY (job, name)
+) STRICT, WITHOUT ROWID;
+
+-- Versions of project skills the owner has approved.
+CREATE TABLE trusted_skills (
+    project    TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    hash       TEXT NOT NULL,
+    trusted_ms INTEGER NOT NULL,
+    PRIMARY KEY (project, name, hash)
+) STRICT, WITHOUT ROWID;

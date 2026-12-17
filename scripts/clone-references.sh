@@ -64,6 +64,22 @@ google-antigravity/antigravity-cli
 teloxide/teloxide
 tokio-rs/tokio
 rusqlite/rusqlite
+celestiaorg/saddler
+localtaskrepo/harnessmux
+normahq/relay
+zwx1127/agent-relay
+songsid/AgEnD
+kevinArgueta96/open-agent-bridge
+jurgen-siegel/rusty-claw
+rsclaw-ai/rsclaw
+Enderfga/claw-orchestrator
+CodeAlive-AI/pragmatic-orchestration
+minhphamdonhat/agentville
+soumatheusgomes/agentville
+omnigent-ai/omnigent
+Dicklesworthstone/mcp_agent_mail_rust
+modelcontextprotocol/rust-sdk
+agentskills/agentskills
 REPOS
 }
 

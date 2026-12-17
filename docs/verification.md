@@ -1,0 +1,71 @@
+# What is shown, and how
+
+Three kinds of evidence, from strong to weak:
+
+- **Real program:** the installed `codex` 0.174.0 and `opencode` 2.4.5 run as in the service. Only the model behind them
+  is an imitation on the same computer. No account, no network. `cargo test --test e2e offline -- --ignored`
+- **Scripted:** the real service, real Git and a real database, with scripted agents and imitations of Telegram and
+  `gh`. `cargo test`
+- **Open:** needs an account, a program or hardware that was not there. Nothing is claimed about it.
+
+## The agent programs
+
+| | Codex 0.174.0 | OpenCode 2.4.5 | Claude | AGY |
+|---|---|---|---|---|
+| Start, handshake, `doctor --online` | real program | real program | scripted | scripted |
+| New session, second question | real program | real program | scripted | scripted |
+| Same session after a restart | real program | real program | scripted | scripted |
+| New session if the old one is gone | real program | real program | scripted | scripted |
+| Our tools over MCP | real program | real program | scripted | off |
+| A permission allowed and refused | real program | real program | scripted | scripted |
+| The settings of a project start nothing | real program | real program | told so, not tried | not known |
+| Reading turns change nothing | real program | real program | scripted | scripted |
+| Cancel | real program | real program | scripted | scripted |
+| Limit reached, not signed in | real program | real program | scripted | scripted |
+| Ends with the service, also after `kill -9` | real program | real program | scripted | scripted |
+| A whole job, as writer and as reviewer | real program | real program | scripted, also as lead | scripted |
+| Sign-in with a plan, answers of a real model | open | open | open | open |
+
+Claude needs `claude-agent-acp` and AGY at least version 1.5.28. Neither is on the development machine. Both use the
+same client as OpenCode, so *scripted* stands for this client, and not for what these two programs really do.
+
+What the real programs taught us is in [research](research.md#behaviour-that-shaped-the-code). Five things were wrong
+before they were tried: Codex started programs that a project named in its own settings, OpenCode made a Git worktree
+without asking, the tools of ClawMesh were missing in the first answer of Codex, a refused sign-in of Codex looked like
+any other error, and one refused request ended the whole turn of OpenCode.
+
+## The rules of a job
+
+| Situation | What has to hold | Tests |
+|---|---|---|
+| A task in General | One job with one topic, and no agent before both are stored | `a_message_becomes_a_merged_pull_request`, `a_job_without_a_topic_waits_until_it_has_another_one` |
+| Telegram sends an update twice | It counts once | `an_update_that_comes_twice_counts_once` |
+| Two jobs at a time | Neither hears of the other | `two_jobs_run_next_to_each_other_and_stay_apart`, `jobs_do_not_hear_each_other` |
+| `/new` in the topic of a job | Another job and topic, the old one stays as it is | `new_inside_a_job_starts_another_one` |
+| Claude is missing or at its limit | The next agent of the list leads | `the_next_agent_leads_when_one_is_missing_or_at_its_limit` |
+| No agent is there | The job waits and says why | `without_any_agent_the_job_waits_and_says_why` |
+| The lead changes or drops out | The next one gets everything that is stored | `another_lead_takes_over_with_all_that_is_known` |
+| A writer is interrupted | You decide what happens to its changes | `an_interrupted_writer_is_not_repeated_without_asking`, `the_programs_end_with_a_service_that_was_killed_and_the_job_goes_on` |
+| A stranger writes or presses a button | Nothing happens | `strangers_have_no_effect` |
+| One agent asks another | The question and the answer arrive, and are stored | `agents_ask_each_other_and_the_topic_stays_readable` |
+| An agent reaches for another job | Refused | `jobs_do_not_hear_each_other`, `the_secret_decides_who_is_calling` |
+| A skill or a file gives orders | It stays text and permits nothing | `a_skill_of_the_project_counts_only_after_the_owner_has_seen_it`, `what_agents_write_is_data_wherever_it_comes_back`, `settings_that_an_agent_made_are_never_used` |
+| Two want to write | One waits | `only_one_agent_writes_at_a_time` |
+| You reject a plan | Nobody carries it out | `a_rejected_plan_is_made_again_and_never_implemented` |
+| A review finds something serious | It is repaired and reviewed again | `findings_are_repaired_and_the_new_commit_is_reviewed_again` |
+| A check fails | No push, and a limited number of repairs | `a_failing_check_is_repaired_before_anything_is_pushed`, `the_same_failure_twice_stops_the_job` |
+| The commit changes after its review | Review, checks and approval are needed again | `a_review_of_another_version_does_not_count`, `red_ci_is_repaired_and_needs_a_new_approval_to_push` |
+| CI is red, or does not come | No merge | `red_ci_never_leads_to_a_merge`, `ci_that_never_starts_stops_the_job`, `only_a_green_pull_request_with_this_commit_passes` |
+| An approval is for an old commit | It does not count | `an_approval_is_only_for_the_commit_it_was_asked_about`, `an_old_approval_does_not_merge` |
+| Nobody knows whether the merge worked | GitHub is asked before anything else | `a_merge_whose_answer_got_lost_is_looked_up` |
+| The topic is gone, Telegram is slow | Nothing is lost, and the job gets another topic | `a_deleted_topic_keeps_the_job_until_there_is_another_one`, `posts_survive_rate_limits_and_refusals` |
+| Cancel | The agent and everything it started end, the work is kept | `cancel_ends_the_turn_and_everything_the_agent_started`, `what_a_cancelled_writer_left_is_not_built_on_silently` |
+| The service dies at any moment | The job comes to its end, and nothing happens twice | `a_job_survives_a_crash_at_any_moment`, `every_job_can_go_on_and_reach_its_end` |
+| An agent knows no skills | They are part of what it is told | `a_skill_of_the_project_counts_only_after_the_owner_has_seen_it` |
+| The end of a job | Commit, reviews, checks and what is left to worry about | `a_message_becomes_a_merged_pull_request` |
+
+## Open
+
+- Real accounts of all four agents: `cargo test --test e2e accounts -- --ignored`, see the [runbook](runbook.md)
+- A real Telegram group and a real GitHub repository
+- A Raspberry Pi, the systemd unit, and a run of 24 hours

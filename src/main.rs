@@ -1,34 +1,80 @@
 use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
 use tokio::time::sleep;
-use tokio_util::sync::CancellationToken;
 
-use agent_team::config::{Config, Place};
-use agent_team::coordinator::{Coordinator, StopSwitch, prepare_state_dir};
-use agent_team::flow::Env;
-use agent_team::model::Room;
-use agent_team::redact::{redact, register};
-use agent_team::scheduler::show;
-use agent_team::store::{self, Store};
-use agent_team::{doctor, telegram};
+use clawmesh::agents::health::Health;
+use clawmesh::config::Config;
+use clawmesh::doctor::{self, Reach};
+use clawmesh::domain::JobId;
+use clawmesh::messaging::mcp;
+use clawmesh::orchestration::{Engine, Env};
+use clawmesh::redact::{redact, register};
+use clawmesh::service;
+use clawmesh::storage::{self, Store, outbox};
 
-const USAGE: &str = "\
-usage: team <command> [--config <file>]      (default: config.toml)
+/// Local control plane for coding agents, with one Telegram topic per job.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[arg(long, global = true, default_value = "config.toml", value_name = "FILE")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
 
-  serve              run the coordinator
-  say [--topic <id>] <text>
-                     the same as writing <text> in the group, commands included
-  watch              follow all rooms in this terminal
-  doctor [--account] check the setup; sends no prompt and no message
-  backup <file>      consistent copy of the database, also while serving
-  version";
+#[derive(Subcommand)]
+enum Command {
+    /// Run the service
+    Run,
+    /// Check the setup; sends no prompt and no message
+    Doctor {
+        /// Also ask Telegram, GitHub and Codex whether they accept your sign-in
+        #[arg(long)]
+        online: bool,
+    },
+    /// Show all jobs, or one
+    Status {
+        #[arg(value_parser = job_id)]
+        job: Option<JobId>,
+    },
+    /// Write to the service from here, commands included
+    Say {
+        /// The same as writing in the topic of this job
+        #[arg(long, value_parser = job_id)]
+        job: Option<JobId>,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// Follow what is posted
+    Watch {
+        /// Only what belongs to this job
+        #[arg(long, value_parser = job_id)]
+        job: Option<JobId>,
+    },
+    /// Write a consistent copy of the database, also while the service runs
+    Backup { file: PathBuf },
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Started by agents to reach the tools of the service
+    #[command(hide = true)]
+    Mcp,
+}
+
+/// The configuration file
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Read the file and say what is wrong with it
+    Check,
+}
+
+fn job_id(text: &str) -> Result<JobId, &'static str> {
+    text.parse().map_err(|()| "a job looks like J-00041 or 41")
+}
 
 fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -38,7 +84,7 @@ fn main() -> ExitCode {
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(|| RedactedStderr)
         .init();
-    match run() {
+    match start(Cli::parse()) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {}", redact(&format!("{e:#}")));
@@ -47,146 +93,74 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut config = PathBuf::from("config.toml");
-    if let Some(at) = args.iter().position(|a| a == "--config") {
-        config = args.get(at + 1).context("--config needs a file")?.into();
-        args.drain(at..at + 2);
+fn start(cli: Cli) -> Result<ExitCode> {
+    let threads = if matches!(cli.command, Command::Run) { 2 } else { 1 };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
+    if matches!(cli.command, Command::Mcp) {
+        runtime.block_on(mcp::bridge())?;
+        // Reading standard input cannot be interrupted, so do not wait for it.
+        runtime.shutdown_background();
+        return Ok(ExitCode::SUCCESS);
     }
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let runtime =
-        |threads: usize| tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build();
-    match words[..] {
-        ["version" | "--version"] => println!("team {}", env!("CARGO_PKG_VERSION")),
-        ["serve"] => {
-            let cfg = Config::load(&config)?;
-            runtime(cfg.service.worker_threads)?.block_on(serve(cfg))?;
-        }
-        ["doctor"] | ["doctor", "--account"] => {
-            let cfg = Config::load(&config)?;
-            if !runtime(1)?.block_on(doctor::run(&cfg, words.len() == 2))? {
-                return Ok(ExitCode::FAILURE);
+    let cfg = Config::load(&cli.config)?;
+    runtime.block_on(async {
+        match cli.command {
+            Command::Run => service::run(cfg).await?,
+            Command::Doctor { online } => {
+                let reach = if online { Reach::Online } else { Reach::Local };
+                if !doctor::run(&cfg, reach).await? {
+                    return Ok(ExitCode::FAILURE);
+                }
             }
+            Command::Status { job } => status(cfg, job).await?,
+            Command::Say { job, text } => say(&cfg, job, text.join(" ")).await?,
+            Command::Watch { job } => watch(&cfg, job).await?,
+            Command::Backup { file } => backup(&cfg, &file).await?,
+            Command::Config(ConfigCommand::Check) => {
+                println!("{} is fine: {} projects", cli.config.display(), cfg.projects.len());
+            }
+            Command::Mcp => {}
         }
-        ["say", "--topic", topic, ref text @ ..] if !text.is_empty() => {
-            let topic = topic.parse().context("--topic needs the number of a topic")?;
-            let cfg = Config::load(&config)?;
-            runtime(1)?.block_on(say(&cfg, Some(topic), text.join(" ")))?;
-        }
-        ["say", ref text @ ..] if !text.is_empty() => {
-            let cfg = Config::load(&config)?;
-            runtime(1)?.block_on(say(&cfg, None, text.join(" ")))?;
-        }
-        ["watch"] => {
-            let cfg = Config::load(&config)?;
-            runtime(1)?.block_on(watch(&cfg))?;
-        }
-        ["backup", target] => {
-            let cfg = Config::load(&config)?;
-            runtime(1)?.block_on(backup(&cfg, Path::new(target)))?;
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return Ok(ExitCode::from(2));
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-async fn serve(cfg: Config) -> Result<()> {
-    let cfg = Arc::new(cfg);
-    let dir = &cfg.service.state_dir;
-    prepare_state_dir(dir).with_context(|| format!("state directory {}", dir.display()))?;
-    // Two coordinators would both answer. The lock ends with the process.
-    let lock = std::fs::File::create(dir.join("lock"))?;
-    if lock.try_lock().is_err() {
-        bail!("another instance is using {}", dir.display());
-    }
-    let store = Store::open(&dir.join("team.db"))?;
-
-    let available = cfg.available_agents();
-    tracing::info!(agents = %available.join(", "), "starting");
-    for name in cfg.agents.keys().filter(|n| !available.contains(n)) {
-        tracing::warn!(agent = %name, "not available, see `team doctor`");
-    }
-    let bots = Arc::new(telegram::Bots::connect(&cfg).await?);
-    let env = Arc::new(Env { cfg: cfg.clone(), available, usernames: bots.usernames.clone() });
-
-    let shutdown = CancellationToken::new();
-    let stop = StopSwitch::default();
-    let (wake, woken) = watch::channel(());
-    let (control, control_events) = mpsc::channel(cfg.service.queue_capacity);
-    let (direct, direct_calls) = mpsc::channel(64);
-
-    let coordinator = Coordinator::new(env, store.clone(), stop.clone(), wake, direct);
-    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
-    tasks.spawn(coordinator.run(control_events, shutdown.clone()));
-    for (room, place) in [(Room::Main, None), (Room::Inner, cfg.telegram.inner)] {
-        tasks.spawn(telegram::send_outbox(bots.clone(), store.clone(), room, place, woken.clone(), shutdown.clone()));
-    }
-    let polled: Vec<String> = match cfg.telegram.poll_all {
-        true => bots.names().cloned().collect(),
-        false => vec![cfg.telegram.receiver.clone()],
-    };
-    for name in polled {
-        tasks.spawn(telegram::receive(
-            bots.clone(),
-            name,
-            cfg.clone(),
-            store.clone(),
-            stop.clone(),
-            control.clone(),
-            shutdown.clone(),
-        ));
-    }
-    drop(control);
-    let (bots, token) = (bots.clone(), shutdown.clone());
-    tasks.spawn(async move {
-        telegram::send_direct(bots, direct_calls, token).await;
-        Ok(())
-    });
-    tracing::info!("ready");
-
-    let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
-    let mut result = tokio::select! {
-        _ = term.recv() => Ok(()),
-        _ = int.recv() => Ok(()),
-        // No task ends by itself unless something is broken.
-        ended = tasks.join_next() => match ended {
-            Some(Ok(Err(e))) => Err(e),
-            Some(Err(e)) => Err(e.into()),
-            _ => Err(anyhow::anyhow!("a service task ended unexpectedly")),
-        },
-    };
-    tracing::info!("stopping");
-    shutdown.cancel();
-    while let Some(ended) = tasks.join_next().await {
-        if let (Ok(()), Ok(Err(e))) = (&result, ended) {
-            result = Err(e);
-        }
-    }
-    result
+        Ok(ExitCode::SUCCESS)
+    })
 }
 
 /// The database of a service that has run before.
 fn existing_store(cfg: &Config) -> Result<Store> {
-    let path = cfg.service.state_dir.join("team.db");
-    if !path.exists() {
-        bail!("there is no database at {}; start the service once", path.display());
-    }
-    Store::open(&path)
+    let path = &cfg.storage.path;
+    ensure!(path.exists(), "there is no database at {}; start the service once", path.display());
+    Store::open(path)
+}
+
+/// Text from agents must not be able to control the terminal.
+fn show(text: &str) {
+    let text: String = redact(text).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    println!("{text}");
+}
+
+async fn status(cfg: Config, job: Option<JobId>) -> Result<()> {
+    let store = existing_store(&cfg)?;
+    let env = Env { health: Health::probe(&cfg), cfg: Arc::new(cfg), bot_id: 0, bot_username: String::new() };
+    show(&store.tx(move |c| Engine::new(c, &env, "").status(job)).await?);
+    Ok(())
 }
 
 /// Leave a message of the owner for the service, and wait until it is taken.
-async fn say(cfg: &Config, topic_id: Option<i32>, text: String) -> Result<()> {
-    let place = Place { chat_id: cfg.telegram.chat_id, topic_id };
-    ensure!(!cfg.telegram.is_display(place), "nobody reads what is written in this topic");
+async fn say(cfg: &Config, job: Option<JobId>, text: String) -> Result<()> {
     let store = existing_store(cfg)?;
-    let id = store.tx(move |c| store::add_to_inbox(c, topic_id, &text)).await?;
+    let id = store
+        .tx(move |c| {
+            if let Some(job) = job
+                && storage::jobs::find(c, job)?.is_none()
+            {
+                bail!("there is no job {job}");
+            }
+            storage::add_local_input(c, job, &text)
+        })
+        .await?;
     for _ in 0..50 {
         sleep(Duration::from_millis(100)).await;
-        if !store.tx(move |c| store::in_inbox(c, id)).await? {
+        if !store.tx(move |c| storage::has_local_input(c, id)).await? {
             println!("sent");
             return Ok(());
         }
@@ -195,33 +169,26 @@ async fn say(cfg: &Config, topic_id: Option<i32>, text: String) -> Result<()> {
     Ok(())
 }
 
-/// Print the newest messages of all rooms, and then each new one.
-async fn watch(cfg: &Config) -> Result<()> {
-    for token in cfg.agents.values().filter_map(|a| std::env::var(&a.bot_token_env).ok()) {
+/// Print the newest posts, and then each new one.
+async fn watch(cfg: &Config, job: Option<JobId>) -> Result<()> {
+    if let Ok(token) = std::env::var(&cfg.telegram.bot_token_env) {
         register(token.trim());
     }
     let store = existing_store(cfg)?;
-    let tz = cfg.service.time_zone()?;
-    let mut last = store.tx(|c| store::posts_before_last(c, 20)).await?;
+    let mut last = store.tx(move |c| outbox::before_last(c, job, 20)).await?;
     loop {
-        for post in store.tx(move |c| store::posts_after(c, last)).await? {
-            last = post.delivery_id;
-            // Text from agents must not be able to control the terminal.
-            let text: String = redact(&telegram::render(&post))
-                .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                .collect();
-            println!("── {} · {} · {}\n{text}\n", show(post.created_ms, &tz), post.room, post.sender);
+        for (id, of, body) in store.tx(move |c| outbox::after(c, job, last)).await? {
+            last = id;
+            let place = of.map_or_else(|| "General".to_owned(), |job| job.to_string());
+            show(&format!("── {place}\n{body}\n"));
         }
         sleep(Duration::from_secs(1)).await;
     }
 }
 
 async fn backup(cfg: &Config, target: &Path) -> Result<()> {
-    if target.exists() {
-        bail!("{} already exists", target.display());
-    }
-    existing_store(cfg)?.backup_to(target.to_owned()).await?;
+    ensure!(!target.exists(), "{} already exists", target.display());
+    existing_store(cfg)?.backup_to(target.to_owned()).await.context("cannot write the copy")?;
     println!("wrote {}", target.display());
     Ok(())
 }

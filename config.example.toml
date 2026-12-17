@@ -1,79 +1,66 @@
-# Copy to config.toml. This file must not contain secrets: bot tokens come from
-# the environment variables named below.
-
-[service]
-worker_threads = 2
-state_dir = "/var/lib/agent-team/state"
-max_active_turns = 4        # across all agents
-max_turns_per_agent = 2
-max_live_processes = 4      # idle agents are closed to stay under this
-idle_timeout_secs = 300
-turn_timeout_secs = 900
-write_timeout_secs = 3600   # for turns that change files, with builds and tests
-approval_timeout_secs = 600
-timezone = "Europe/London"  # for /schedule
-retention_days = 90         # finished tasks and their messages; 0 keeps them
+# Copy to config.toml. This file must not contain secrets: the bot token comes
+# from the environment variable named below, and every agent is signed in with
+# its own program. Unknown names are errors, so a typing mistake does not go
+# unnoticed. Everything that is not marked as needed can be left out.
 
 [telegram]
-chat_id = -1001234567890    # a private supergroup
-owner_ids = [123456789]     # numeric user ids, never names
-receiver = "claude"         # turn privacy mode off for this bot in BotFather
-poll_all = false            # true: every bot polls, duplicates are dropped
+bot_token_env = "CLAWMESH_BOT_TOKEN"
+allowed_chat_ids = [-1001234567890] # needed: private supergroups with topics
+owner_user_ids = [123456789]        # needed: numeric user ids, never names
+forum_topics = true                 # fixed: every job has a topic
+polling = true                      # fixed: nothing listens on the network
+identity_mode = "single"            # fixed: one bot, with labels for the agents
+new_job_from_general = true         # an ordinary message in General is a job
+auto_close_completed_topics = false
+# Two topics that only show things, if you want them:
+# audit_thread_id = 12              # what the agents write to each other
+# status_thread_id = 13             # all open jobs, every few hours
+# status_every_hours = 4
 
-# Optional rooms that only show things. A topic of the group above, or a group or
-# channel of its own with all bots in it.
-# [telegram.inner]            # what the agents say to each other
-# chat_id = -1001234567890
-# topic_id = 12
-#
-# [telegram.reports]          # what happened, unless nothing did
-# chat_id = -1001234567890
-# topic_id = 13
-# schedule = "0 */4 * * *"    # minute, hour, day, month, weekday
-# agent = "claude"            # writes them, one turn each; without: a plain list
+[orchestration]
+lead_priority = ["claude", "codex", "opencode", "agy"]
+implementer_priority = ["codex", "opencode", "claude", "agy"]
+reviewer_priority = ["codex", "claude", "opencode", "agy"]
+default_mode = "full"               # quick, full, council or research
+max_running_jobs = 2
+max_active_turns = 3
+max_child_tasks = 12                # tasks agents may create in one job
+max_delegation_depth = 2
+max_plan_rounds = 3
+max_repair_rounds = 3
+max_council_rounds = 2
+max_job_turns = 60                  # then the job stops and asks you
+turn_timeout_seconds = 1800
+idle_session_seconds = 300
+start_timeout_seconds = 60
+cancel_grace_seconds = 10
+allow_self_review_as_independent = false
 
-# Budget of one request, including everything agents start because of it.
-[limits]
-max_turns = 16
-max_minutes = 30
-max_generation = 8
-max_delegations = 6
-council_rounds = 3          # independent proposals + up to two critique rounds
-review_rounds = 2
-work_turns = 60             # budget of /work and /implement
-work_minutes = 240
-max_parts = 6               # of one /work
+[integration]
+strategy = "official_acp_native"    # fixed, see docs/adr/0001-agent-integration.md
+github_cli = "gh"
 
-# npm install -g @agentclientprotocol/claude-agent-acp@<pinned version>
+# You do not need all four. Leave out or switch off what you do not have.
+
+# Claude Code through the ACP adapter of the protocol's own project:
+#   npm install -g @agentclientprotocol/claude-agent-acp@<version you checked>
 [agents.claude]
+enabled = true
 command = "claude-agent-acp"
-protocol = "acp"
-bot_token_env = "CLAUDE_BOT_TOKEN"
+max_active_turns = 1
 read_only_mode = "plan"
 write_mode = "default"
-# about = "careful reviews"  # the others see this when they share out work
 
 [agents.codex]
-command = "codex"
-args = ["app-server"]
-protocol = "codex_app_server"
-bot_token_env = "CODEX_BOT_TOKEN"
+enabled = true
+command = "codex"                   # started as `codex app-server`
+max_active_turns = 1
+allow_api_key = false               # true accepts billing per token
 
-# `agy acp` needs Antigravity CLI 1.5 or newer.
-[agents.agy]
-command = "agy"
-args = ["acp"]
-protocol = "acp"
-bot_token_env = "AGY_BOT_TOKEN"
-can_write = false           # until its permission prompts are verified
-
-# Needs OpenCode 2. It allows every tool unless told otherwise, so the settings
-# under `env` are what makes it ask. `team` does not start without them.
 [agents.opencode]
-command = "opencode"
-args = ["acp"]
-protocol = "acp"
-bot_token_env = "OPENCODE_BOT_TOKEN"
+enabled = true
+command = "opencode"                # started as `opencode acp`
+max_active_turns = 1
 read_only_mode = "reader"
 write_mode = "build"
 
@@ -81,20 +68,71 @@ write_mode = "build"
 OPENCODE_DISABLE_AUTOUPDATE = "1"
 # A project's own opencode.json and plugins could switch the questions off or
 # start programs. This also leaves out the project's AGENTS.md.
+# Whatever is not named below has to stay forbidden: some tools of OpenCode do
+# not ask, whatever the setting, such as the one that makes a git worktree.
 OPENCODE_DISABLE_PROJECT_CONFIG = "1"
 OPENCODE_CONFIG_CONTENT = '''
 {
   "permission": {
-    "*": "ask",
+    "*": "deny",
+    "bash": "ask", "edit": "ask", "webfetch": "ask", "websearch": "ask", "external_directory": "ask",
     "read": { "*": "allow", "*.env": "ask", "*.env.*": "ask" },
-    "grep": "allow", "glob": "allow", "list": "allow"
+    "grep": "allow", "glob": "allow", "list": "allow", "execute": "allow", "clawmesh_*": "allow"
   },
   "agent": { "reader": { "mode": "primary", "permission": { "edit": "deny" } } }
 }
 '''
 
-[projects.demo]
-path = "/srv/projects/demo"
-writable = false            # true allows /work and /implement, in worktrees
-mode = "auto"               # direct, parallel, auto or council
-# topic_id = 12
+[agents.agy]
+enabled = true
+command = "agy"                     # started as `agy acp`, needs 1.5 or newer
+max_active_turns = 1
+can_write = false                   # until you have checked its sandbox
+mcp = false                         # it then uses the block at the end of a reply
+
+[storage]
+path = "~/.local/share/clawmesh/state.sqlite3"
+artifact_dir = "~/.local/share/clawmesh/artifacts"
+workspace_dir = "~/.local/share/clawmesh/workspaces"
+retention_days = 90                 # finished jobs; 0 keeps them
+
+[security]
+require_plan_approval = true
+require_push_approval = true
+approval_hours = 72
+permission_minutes = 10
+# These cannot be changed:
+require_merge_approval = true
+allow_force_push = false
+allow_production_deploy = false
+redact_telegram_output = true
+allow_untrusted_skill_scripts = false
+
+[projects.example]
+path = "/srv/projects/example"
+base_branch = "main"
+completion = "manual_merge"         # local_only, pr_only or manual_merge
+github = "owner/example"            # checked against the remote before a push
+allowed_agents = ["claude", "codex", "opencode", "agy"]
+required_checks = ["fmt", "lint", "test"]
+required_ci = []                    # names of CI checks that must have run
+merge_method = "squash"             # squash, merge or rebase
+# Checks run code that agents wrote. A sandbox goes in front of every command:
+# check_sandbox = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-net"]
+allow_unsandboxed_checks = true
+# Each check starts in a new folder. Variables of the service that keep a cache:
+# check_env_pass = ["CARGO_HOME"]
+# May jobs change files with which agent programs start things, such as
+# .claude/, .mcp.json or opencode.json?
+# allow_agent_files = false
+# quick_skips_plan_approval = false
+
+[projects.example.commands.fmt]
+argv = ["cargo", "fmt", "--all", "--", "--check"]
+
+[projects.example.commands.lint]
+argv = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+
+[projects.example.commands.test]
+argv = ["cargo", "test", "--all-targets"]
+timeout_seconds = 1800

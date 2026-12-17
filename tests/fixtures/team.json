@@ -1,0 +1,53 @@
+[
+  {
+    "when": "kind plan",
+    "do": [
+      {
+        "tool": {
+          "name": "report_result",
+          "arguments": {
+            "kind": "plan",
+            "problem": "The file says the wrong thing.",
+            "acceptance_criteria": ["fix.txt says fixed"],
+            "design": "Write fix.txt.",
+            "test_plan": ["look at the file"],
+            "risks": ["nobody reads it"]
+          }
+        }
+      },
+      { "say": "The plan is handed in." }
+    ]
+  },
+  {
+    "when": "kind review",
+    "do": [
+      {
+        "tool": {
+          "name": "report_result",
+          "arguments": { "kind": "review", "reviewed": "$REVIEWED", "verdict": "approved", "findings": [] }
+        }
+      },
+      { "say": "No objections." }
+    ]
+  },
+  {
+    "when": "kind pr_text",
+    "do": [
+      {
+        "tool": {
+          "name": "report_result",
+          "arguments": { "kind": "pr_text", "title": "Write fix.txt", "body": "It said the wrong thing." }
+        }
+      },
+      { "say": "Text is ready." }
+    ]
+  },
+  {
+    "when": "Carry out the approved plan.",
+    "do": [
+      { "write": { "path": "fix.txt", "text": "fixed\n" } },
+      { "tool": { "name": "report_result", "arguments": { "kind": "work", "summary": "Wrote fix.txt." } } },
+      { "say": "Wrote fix.txt." }
+    ]
+  }
+]

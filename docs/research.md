@@ -1,106 +1,133 @@
-# Phase 0 research report
+# Research
 
-16 December 2026. Commits are pinned in [reference-lock.tsv](reference-lock.tsv); repeat the download with
-`scripts/clone-references.sh`. It makes shallow clones into `references/` (ignored by Git, about 3 GB) and runs nothing
-from them.
+16 December 2026. The commits are pinned in [reference-lock.tsv](reference-lock.tsv); `scripts/clone-references.sh`
+repeats the download. It makes shallow clones into `references/` (ignored by Git, several GB) and runs nothing from
+them.
 
 **How to read this.** The findings come from reading source code and tests. No reference project was built or started.
-Claims marked *verified* were checked a second time in the source, or by running the installed program. No code was
-copied from any repository.
-
-37 of 38 repositories were available. `gergomiklos/heyagent` could not be cloned and was skipped.
+Claims marked *verified* were checked a second time in the source, or by running an installed agent program. **No code
+was copied from any repository.** 53 of 54 repositories were available; `gergomiklos/heyagent` could not be cloned.
 
 ## Result
 
 | Question | Answer |
 |---|---|
-| Fork or reuse an existing Rust bridge? | No. `roy` has no license, `agentbridge` loses events and can deadlock, `openab` approves every permission request. Their ideas are used, their code is not. |
-| ACP client | Official SDK `agent-client-protocol` 5.9.0, with our own child process. All connection types are `Send`, so no `LocalSet` is needed. |
-| Codex | Native App Server over stdio. `codex-acp` would add a layer on top of the same server. |
-| Claude | `claude-agent-acp` as a child process. It is the official bridge, Apache-2.0. |
-| AGY, OpenCode | Their built-in ACP mode. AGY needs version 1.5 or newer. |
-| Message bus between agents | Our own SQLite queue. None of the reference projects has one that survives a restart *and* limits loops. |
+| A ready library for all four agents? | No. Saddler copies the sign-in file of Codex. See [ADR 0001](adr/0001-agent-integration.md) |
+| Claude, OpenCode, AGY | The official ACP SDK, with our own child process |
+| Codex | Its App Server over stdio |
+| Fork an existing bridge? | No. Those that come close lose events, approve everything, or have no license. Their ideas are used |
+| Messages between agents | Our own tables in SQLite. The projects that have such a queue are made for other things, see below |
+| Merging | None of the projects ties all evidence to one commit. This is the main thing built here |
 
-## Installed programs on the development machine
+## Can the agents do what is needed?
 
-| Program | Version | Finding |
-|---|---|---|
-| `codex` | 0.174.0 | App Server handshake and account check work (*verified*, with an empty home directory, so without an account). 0.178.0 is current; the messages used here have the same format in its published schema |
-| `opencode` | 1.19.4 | ACP v1 handshake works, offers session resume (*verified* in the same way). Has to be updated to 2, see below |
-| `agy` | 1.4.8 | Has no `acp` subcommand. The changelog adds it in 1.5.0, so it has to be updated |
-| `claude` | 2.1.337 | The ACP bridge `claude-agent-acp` is a separate package and not installed. 0.118.0 is current, needs Node 22 |
+*Real* means shown with the installed program and an imitation of its model, *scripted* with an imitation of the
+protocol, *open* that it needs an account or a program that was not there. [Verification](verification.md) has more.
 
-Not tested, because it needs the owner's accounts: real prompts, sign-in, limits, session continuity, cancellation and
-permission behaviour of all four. `tests/live.rs` does this on request, see the [runbook](runbook.md).
+| | Claude | Codex | OpenCode | AGY |
+|---|---|---|---|---|
+| Version read in the source | adapter 0.118.0 | 0.174.0 and 0.178.0 | 2.5.1 | changelog up to 1.5.28 |
+| Installed on the development machine | adapter missing | 0.174.0 | 2.4.5, and 1.19.4, which is refused | 1.4.8, too old |
+| Handshake | scripted | real | real | scripted |
+| New session, second question | scripted | real | real | scripted |
+| Continue after a restart | resume and load, scripted | `thread/resume`, real | resume, real | not stated |
+| Cancel | scripted, can take up to 30 s | real | real | scripted |
+| Permission questions | scripted | real | real | scripted |
+| Read only | `plan` mode, scripted | sandbox `read-only`, real | `reader` mode of our own, real | not checked |
+| Tools over MCP | with the session, scripted | in the `config` of a thread, real | with the session, real | not stated, off |
+| Skills | written into the prompt, for all four alike | | | |
+| How it is billed | not told | told, API keys refused | not told | not told |
 
 ## Behaviour that shaped the code
 
-Codex App Server (`openai/codex`, `codex-rs/app-server`)
+**Codex App Server**
 
 - JSON-RPC without the `jsonrpc` field (*verified*).
 - A missing thread is reported with the generic code -32600 and the text "no rollout found for thread id" (*verified*).
-  Only that text leads to a new session; other errors are reported, so trouble never discards a session.
-- The answer is the `agentMessage` item with `phase: "final_answer"`, otherwise the last one.
-- `account/read` tells a ChatGPT plan from an API key. An API key is refused unless `allow_api_key = true`.
+  Only that text leads to a new session, so other trouble never discards one.
+- `thread/start` accepts a `config`, so our tools are offered to one thread and nothing is written into the owner's
+  settings.
+- It does not wait for MCP servers: the first question of a session went to the model before our tools were there
+  (*verified*). With `required = true` it waits.
+- As soon as a turn may write in a folder, it notes in the owner's `config.toml` that the folder is trusted, and then
+  starts the MCP servers that the project's own `.codex/config.toml` names, without a question and outside of its
+  sandbox (*verified*). So each thread says that its folder is not trusted. That also wins if the owner trusts the
+  folder (*verified*). `AGENTS.md` is then not loaded either, so the prompt says where to look.
+- The cause of a failed turn is either a word or an object with the status of the provider in it (*verified*). A refused
+  sign-in came as the second.
+- `account/read` tells a ChatGPT plan from an API key.
 
-ACP
+**ACP**
 
-- A pending SDK request may stay open forever when the child exits with status 0. Every wait is therefore raced against
-  process exit, a deadline and cancellation.
-- `claude-agent-acp` starts a session in `auto` mode (*verified*). The config must name a mode for reading and one for
-  writing, and a mode the agent does not offer stops the turn.
-- OpenCode allows every tool by default (*verified*), and version 2 ignores `OPENCODE_PERMISSION`, which version 1 used
-  (*verified*: 2.5.1 then ran a command without asking). `OPENCODE_CONFIG_CONTENT` works in both, but a project's own
-  `opencode.json` wins over it, so `OPENCODE_DISABLE_PROJECT_CONFIG` must be set too. The program checks both.
-- OpenCode offers its modes as a session option instead of `modes` (*verified*). In version 2, refusing one request ends
-  the whole turn as `cancelled` (*verified*). The `reader` mode forbids edits beforehand, so a discussion is not lost
-  because of one.
-- Antigravity sends questions to the user as permission requests with ids starting with `interaction_`. Approving one
-  would pick an answer, so they are cancelled.
-- "Allow always" options are never chosen. They would bypass the owner from then on.
+- A request can stay open for ever if the program exits with status 0. So every wait is raced against the end of the
+  process, a deadline and cancelling.
+- `claude-agent-acp` starts a session in `auto` mode (*verified*). The configuration must name a mode for reading and
+  one for writing, and a mode the agent does not offer stops the turn.
+- OpenCode allows every tool by default (*verified*). Version 2 ignores `OPENCODE_PERMISSION` (*verified*: it then ran a
+  command without asking). `OPENCODE_CONFIG_CONTENT` works, but a project's own `opencode.json` wins over it, so
+  `OPENCODE_DISABLE_PROJECT_CONFIG` must be set too. Version 1 runs plugins of the project even then, so it is refused.
+- Claude's adapter loads the settings of the project unless told otherwise (read in the source of 0.118.0). They can
+  hold hooks and rules that allow commands without a question. It gets `settingSources: ["user"]`.
+- "Ask" for everything is not enough for OpenCode 2. Some of its tools never ask: in a reading turn it made a Git
+  worktree without a question (*verified*). So everything is forbidden that is not named, see `config.example.toml`.
+- OpenCode 2 does not show its model the tools of a server. The model writes code that calls them, in a tool named
+  `execute` (*verified*). What this code fetches is asked for like any other access to the network (*verified*).
+- OpenCode 2 ends the whole turn if one request is refused (*verified*). It is then told to go on without it, at most
+  three times in a turn. The `reader` mode forbids edits beforehand.
+- OpenCode 2 repeats a request for over a minute when a limit is reached, before it reports that (*verified*).
+- AGY sends questions for the user as permission requests with ids that start with `interaction_`. They are cancelled,
+  because approving one would pick an answer.
+- "Allow always" is never chosen. It would go around the owner from then on.
 
-Telegram
+**Telegram**
 
-- Whether one bot sees messages of another bot is **not proven**; documentation and projects disagree. The design does
-  not depend on it.
-- `sendMessage` has no idempotency key. A send with an unclear result is recorded as uncertain and not repeated.
-- teloxide-core's HTTP client gives up after 17 seconds and ignores the polling timeout (*verified*), so polls are 10
-  seconds long.
+- `createForumTopic` and `sendMessage` have no key against repetition, and no method lists the topics of a group. An
+  unclear result is therefore never repeated, and for a topic the owner is asked.
+- Button data holds at most 64 bytes, so it contains a random id and not the question.
+- The HTTP client of teloxide-core gives up after 17 seconds and ignores the polling timeout (*verified*), so polls are
+  10 seconds long.
 
-## Reviewed projects
+## Projects for this version
 
-### Rust bridges
-
-| Project | License | Finding | Decision |
+| Project | License | Finding | Used as |
 |---|---|---|---|
-| [roy](https://github.com/strelov1/roy) | **none** | Good ownership of the child and its death (`crates/roy/src/transport/acp/mod.rs`). Uses only `kill_on_drop`, so grandchildren survive; the idle sweep does not check for running turns (`manager.rs`). Scripted fake agent in its tests | Ideas only |
-| [agentbridge](https://github.com/warren830/agentbridge) | MIT | Drops events when a channel is full and holds the child's mutex while waiting for it (`acp/session.rs`). Telegram buttons are shown but their presses are discarded | Skip |
-| [openab](https://github.com/openabdev/openab) | MIT | Process groups and an environment allowlist (`connection.rs`), cancellation that does not wait for the session lock (`pool.rs`). Approves all permission requests; counts mention offsets in the wrong unit | Adopt ideas |
+| [Saddler](https://github.com/celestiaorg/saddler) | MIT or Apache-2.0 | One interface for all four. Copies `auth.json` of Codex into its own folder and back | Rejected, see the ADR |
+| [HarnessMux](https://github.com/localtaskrepo/harnessmux) | MIT | Careful list of modes and versions for each agent. Own process and sockets, OpenCode marked as not live | Comparison for modes |
+| [Relay](https://github.com/normahq/relay) | MIT | The topic is the key of the session. Its automatic refusal picks the first option, whatever it is. Sends again after any network error | Idea: topic and session |
+| [Agent Relay](https://github.com/zwx1127/agent-relay) | MIT | Has an error for "unknown whether delivered". Skips messages that came while it was off | Idea: unknown is a result of its own |
+| [AgEnD](https://github.com/songsid/AgEnD) | MIT | The best outbox of all, with a state for uncertain (`src/delivery-outbox.ts`), and a check of topics with three answers. Skips permissions by default | Ideas: both |
+| [Open Agent Bridge](https://github.com/kevinArgueta96/open-agent-bridge) | MIT | The same message id returns the stored row. Marks text of other agents as foreign | Ideas: both |
+| [MCP Agent Mail, Rust](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) | MIT with an extra clause about OpenAI and Anthropic | Mailboxes and reservations of files for many agents. A server of its own with its own database, nightly Rust and 839 packages in its lock file | Idea: the same key with other content is an error. Not a dependency, because one process and one database are the point here |
+| [Claw Orchestrator](https://github.com/Enderfga/claw-orchestrator) | MIT | Ties a verdict to a fingerprint of the code (`src/verify/baseline.ts`), and changes to the next agent in a fixed order | Ideas: both |
+| [Omnigent](https://github.com/omnigent-ai/omnigent) | Apache-2.0 | Merges with `--match-head-commit` (`omnigent/runner/github_resource.py`) | Idea: the same option |
+| [Agentville, monitoring](https://github.com/soumatheusgomes/agentville) | Apache-2.0 | Its merge gate lets a pull request without any checks pass | Warning: no CI is not green CI |
+| [Agentville](https://github.com/minhphamdonhat/agentville) | MIT | Plan, build, validate, review as rules in prompts only | Shows why the program has to decide |
+| [Pragmatic Orchestration](https://github.com/CodeAlive-AI/pragmatic-orchestration) | MIT | Ids of the caller against double work | Idea |
+| [RsClaw](https://github.com/rsclaw-ai/rsclaw) | MIT or Apache-2.0 | Detects loops by repeated content. Ignores how long Telegram asks it to wait | Idea: the same failure twice |
+| [RustyClaw](https://github.com/jurgen-siegel/rusty-claw) | **none** | Queue of files between processes | Nothing |
+| [Agent Skills](https://github.com/agentskills/agentskills) | Apache-2.0, text CC-BY-4.0 | The format of `SKILL.md` | Followed |
+| [MCP, Rust](https://github.com/modelcontextprotocol/rust-sdk) | changing from MIT to Apache-2.0 | Complete and official | Not needed for four methods, see the ADR |
 
-### Protocol and runtimes
+AgentsVille, a product with a web page, has no public repository that could be confirmed, so it was not looked at.
 
-| Project | License | Finding | Decision |
+## Projects read for the first version
+
+| Project | License | Finding | Used as |
 |---|---|---|---|
-| [ACP Rust SDK](https://github.com/agentclientprotocol/rust-sdk) | Apache-2.0 | Official, `Send`, accepts our own pipes | Dependency |
-| [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) | Apache-2.0 | Offers resume and load. A cancellation may take up to 30 seconds | External program |
-| [codex-acp](https://github.com/agentclientprotocol/codex-acp) | Apache-2.0 | Wraps the App Server | Skip, native client instead |
-| [acpx](https://github.com/openclaw/acpx) | MIT | Rules for resume, load and new session (`reconnect.ts`), permissions by kind of tool, shutdown in stages, list of agent quirks | Adopt ideas |
+| [ACP Rust SDK](https://github.com/agentclientprotocol/rust-sdk) | Apache-2.0 | Official, accepts our own pipes | Dependency |
+| [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) | Apache-2.0 | The bridge to Claude Code | Program you install |
+| [codex-acp](https://github.com/agentclientprotocol/codex-acp) | Apache-2.0 | Another layer on top of the App Server | Not used |
+| [acpx](https://github.com/openclaw/acpx) | MIT | Rules for resume, load and a new session, stopping in stages, oddities of each agent | Ideas |
+| [takopi](https://github.com/banteg/takopi) | MIT | Good handling of worktrees and progress. Sends again after unclear errors | Ideas |
+| [roy](https://github.com/strelov1/roy) | **none** | Good ownership of the child process, but its grandchildren survive. Scripted agent in the tests | Ideas |
+| [agentbridge](https://github.com/warren830/agentbridge) | MIT | Loses events when a queue is full, can block itself | Nothing |
+| [openab](https://github.com/openabdev/openab) | MIT | Process groups and a list of allowed variables. Approves every request | Ideas |
+| [telegram-ai-bridge](https://github.com/AliceLJY/telegram-ai-bridge) | MIT | Its limit for loops never counts, because the function that sets it is not called (*verified*) | Warning |
+| [repowire](https://github.com/prassanna-ravishankar/repowire) | README says MIT, **no license file** | Lasting queue with claims. A button can be pressed by anybody | Ideas |
+| [acpgram](https://github.com/selesnow/acpgram) | MIT | Knows how to start all four. Does not send again after a timeout | Ideas |
+| [llm-council](https://github.com/karpathy/llm-council) | **none** | Independent answers, then criticism without names, then one decides | Idea: the council |
+| [openclaw](https://github.com/openclaw/openclaw) | MIT | Very large; only receiving, approvals and sign-in were read | Ideas |
 
-### Telegram and collaboration
-
-| Project | License | Finding | Decision |
-|---|---|---|---|
-| [telegram-ai-bridge](https://github.com/AliceLJY/telegram-ai-bridge) | MIT | The loop limit never counts: `setA2AMetadata` (`bridge.js`) is not called anywhere (*verified*). Approval ids start at 0 again after a restart | Addressing and splitting ideas, not the bus |
-| [tg-bridge-channel](https://github.com/AliceLJY/tg-bridge-channel) | MIT | Handles output that arrives after a timeout | Idea only |
-| [takopi](https://github.com/banteg/takopi) | MIT | Best outbox (`telegram/outbox.py`) and worktree handling. Repeats `sendMessage` after unclear errors; finds names inside other words | Adopt ideas |
-| [repowire](https://github.com/prassanna-ravishankar/repowire) | README says MIT, **no license file** | Durable queue with claims, delegation rules. Approval presses are not tied to a user | Ideas only |
-| [acpgram](https://github.com/selesnow/acpgram) | MIT | Knows how to start all four runtimes; does not resend after a timeout. Permissive defaults for administrators | Adopt ideas |
-| [llm-council](https://github.com/karpathy/llm-council) | **none** | Independent answers, then anonymous ranking, then one chairman | Idea only, with votes on an exact version instead of a chairman |
-| [openclaw](https://github.com/openclaw/openclaw) | MIT | Very large; only polling, approvals and schedules were read. Stores an update before moving the offset, collapses missed runs into one | Adopt ideas |
-
-### Not reviewed
-
-Cloned and pinned, but not read in depth because the questions above were answered: zeroclaw, picoclaw, nanoclaw,
-nullclaw, ironclaw, hermes-agent, rayclaw, ccbot, TeleCode, CodexClaw, claudebot, openacp, agent-telegram-bridge,
-agent-bridge, acp-connector, Agent2Telegram, antigravity-cli. No statement about their quality is made here.
-`agent-telegram-bridge` and `antigravity-cli` have no license file.
+Cloned and pinned, but **not read in depth**, because the questions were answered: zeroclaw, openacp, picoclaw,
+nanoclaw, nullclaw, ironclaw, hermes-agent, rayclaw, ccbot, TeleCode, CodexClaw, claudebot, agent-telegram-bridge,
+agent-bridge, acp-connector, Agent2Telegram, antigravity-cli. Nothing is said about their quality here.

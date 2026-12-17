@@ -2,62 +2,81 @@
 
 ## What is protected from what
 
+Agents, their answers, repository files, skills of a project, pull requests and everybody else in the group are not
+trusted. The owner, the configuration file and the user account of the service are.
+
 | Risk | Protection | Test |
 |---|---|---|
-| A stranger writes to the bots or taps a button | Only numeric user ids in `owner_ids`, only the configured group, no bots. Everything else is dropped without an answer | `strangers_and_other_groups_are_ignored`, `only_owners_in_the_group_get_through` |
-| An agent does something harmful | Reading inside the workspace is allowed, and for a helper in `/work` or `/implement` also editing inside its worktree. Edits in all other turns are refused. Every command and everything unclear asks you | `only_harmless_requests_pass_without_the_owner` |
-| A tap approves something else than you read | An approval is tied to the message, the exact request, one use and a time limit. A request too long to show completely is refused | `an_approval_is_bound_to_the_owner_the_message_and_one_use` |
-| Text from an agent, a file or a web page gives orders | Such text can only be displayed, or trigger the few listed team actions. It cannot give permissions. Forwarded messages are never commands | `a_message_cannot_fake_another_sender` |
-| Agents talk to each other without end | One budget of turns and minutes per request of yours | `endless_broadcasting_hits_the_budget` |
-| An agent starts work that changes files | Only your `/work` or `/implement` does. The plan an agent writes can only name agents you chose, and helpers cannot start anything | `helpers_cannot_start_anything`, `impossible_plans_are_refused` |
-| Someone gives orders in the inner or the reports room | These rooms are never read | `nothing_is_read_from_a_room_that_only_shows_things` |
-| Permission to write is taken away while work is under way | Checked again before every turn that may write | `a_withdrawn_permission_counts_after_a_restart` |
-| Two agents write in the same folder | A part belongs to one agent. Whoever gives it up gets no further turn in its folder | `a_late_answer_does_not_bring_back_who_gave_up` |
-| A bot token reaches an agent | Agents and all other child processes get a short list of environment variables. Tokens are never stored and are removed from logs, posts and `team watch` | `a_message_goes_to_the_named_agent_and_its_own_bot_answers` |
-| An agent leaves programs running | Each agent has its own process group, which is ended as a whole | `stop_ends_the_turn_and_everything_the_agent_started` |
-| A file name leads out of the workspace | Links are followed to the real place. Git's own files never count as inside, because changing them can run code | `containment_follows_symlinks_and_refuses_git_files`, `what_counts_as_inside_really_is` |
-| Your uncommitted work is overwritten | Agents write in separate worktrees. Parts are merged into a new `team/…` branch; your checkout and your branches are not touched | `an_implementation_is_reviewed_on_its_own_branch`, `work_is_shared_out_and_comes_together_on_one_branch` |
+| A stranger writes to the bot or taps a button | Only numeric user ids in `owner_user_ids`, only the allowed groups. Everything else is dropped without an answer | `strangers_have_no_effect`, `only_owners_in_an_allowed_group_get_through` |
+| Something is pushed or merged that you did not see | An approval belongs to a hash of exactly what was asked: the commit, the branch, the target, and for a push also the title and text of the pull request. It can be used once and ends after `approval_hours` | `an_approval_is_only_for_the_commit_it_was_asked_about`, `an_approval_to_push_is_also_for_the_text`, `an_approval_to_push_does_not_keep`, `an_expired_approval_does_not_merge_at_the_last_moment` |
+| An agent claims that tests passed or that you agreed | No step follows from what a model says. `clawmesh` runs the checks itself and asks GitHub itself | `no_evidence_is_ever_skipped`, `red_ci_never_leads_to_a_merge` |
+| A review of other code counts | A review has to name the full commit it is about | `a_review_of_another_version_does_not_count` |
+| An agent approves its own work | Such a review needs your consent | `a_review_of_ones_own_work_needs_the_owner` |
+| The merge goes wrong, or its answer gets lost | GitHub is told which commit it must be (`--match-head-commit`). Afterwards the program looks whether it really is merged, also after `/cancel` | `a_merge_whose_answer_got_lost_is_looked_up`, `nobody_is_left_in_doubt_about_a_merge` |
+| A commit of somebody else gets into the pull request | The job stops if the pull request shows a commit it did not make, or comes from a copy of the repository | `only_a_green_pull_request_with_this_commit_passes`, `a_pull_request_from_a_copy_is_not_ours` |
+| A push goes to another place | The addresses for reading and for pushing must both be the configured repository. Never with force | `a_remote_has_to_be_the_configured_repository`, `a_push_is_repeatable_and_never_forced` |
+| An agent does something harmful during a turn | Reading, and for a writer editing, inside its folder is allowed. Edits in other turns are refused. Every command and everything unclear asks you | `only_harmless_requests_pass_without_the_owner` |
+| You approve more than you read | Hidden characters are spelled out. A request that is too long to show or contains a credential is refused, and so is everything after five open questions in one turn. A plan or text that does not fit is refused instead of cut. A permission is for one request, for a few minutes. "Always allow" is never chosen | `a_permission_is_given_once_by_the_owner_for_one_thing`, `an_agent_cannot_bury_the_owner_in_questions`, `nothing_hides_in_what_the_owner_reads`, `a_plan_is_shown_to_the_last_word_or_refused`, `the_owner_sees_all_of_a_request` |
+| An agent goes around a gate | `git push`, `gh pr merge`, `gh api`, `sudo` and the like are refused at once. Agents do not get `GH_TOKEN` or the SSH agent | `commands_around_the_gates_are_refused_at_once` |
+| An agent answers for you | `clawmesh say` cannot answer a question, neither with `/approve` nor by writing the answer | `only_a_person_in_telegram_answers_a_question` |
+| An agent plants something that runs later | Git works in a folder only as long as it is the worktree that was made for the job, and never with settings, hooks or repositories from inside it. Changes to the folders and files with which agent programs start things, such as `.claude`, `.mcp.json` or `opencode.json`, always need your permission and are not committed unless the project has `allow_agent_files = true` | `settings_that_an_agent_made_are_never_used`, `files_for_the_programs_of_agents_are_found`, `containment_follows_symlinks_and_refuses_files_that_run_things` |
+| A project brings settings that start programs or switch off questions | The settings of a project are not used: Codex is told that the folder is not trusted, Claude and OpenCode get only yours. Shown with the real Codex and OpenCode; for Claude only that its adapter is told so | `codex_starts_nothing_that_a_project_names`, `opencode_starts_nothing_that_a_project_names`, `a_message_becomes_a_merged_pull_request` |
+| A check passes because of something that is not in the commit | Checks run in a folder of their own that shows the commit and nothing else, not even files that Git ignores | `a_shown_commit_has_no_ignored_files_either` |
+| An agent reaches another job | Each agent process has its own secret for the tools. Job, agent and task follow from it and not from what it says | `the_secret_decides_who_is_calling`, `jobs_do_not_hear_each_other` |
+| Text from a file or a page gives orders | It is marked as data in every prompt and cannot end the mark. The same goes for what an agent wrote, wherever it comes back. It can at most mislead a model, and the model cannot decide anything | `data_cannot_leave_its_mark`, `forwarded_text_is_data`, `what_agents_write_is_data_wherever_it_comes_back` |
+| A skill of a project changes the rules | It counts only after you approved exactly this version. It is text and cannot give permissions. Its scripts are not run | `a_skill_of_the_project_counts_only_after_the_owner_has_seen_it` |
+| Two agents write at the same time, or one builds on leftovers | One writer for each job. Changes that are not committed stay until you have said what happens to them, also if the job was cancelled in between | `only_one_agent_writes_at_a_time`, `an_interrupted_writer_is_not_repeated_without_asking`, `what_a_cancelled_writer_left_is_not_built_on_silently` |
+| Agents keep each other or the service busy without end | Limits for tasks, depth, rounds and turns of each job, and for connections of each agent process. An error in one job stops that job only | `delegation_has_limits`, `a_job_has_a_budget`, `one_process_cannot_take_all_connections`, `a_broken_job_does_not_stop_the_others` |
+| A secret gets out | Child processes get a short list of variables and never the bot token. Known secrets and things that look like one are removed from logs, posts and stored text. Added lines that look like a credential are shown before the push | `the_environment_is_an_allowlist`, `hides_registered_and_well_known_secrets`, `hides_private_keys`, `added_credentials_are_pointed_out` |
+| A program stays behind | Each agent and each check has its own process group, which is ended as a whole. If the service was killed, its next start ends what it left | `cancel_ends_the_turn_and_everything_the_agent_started`, `a_new_start_ends_only_what_the_last_one_left_behind` |
+| Your uncommitted work is touched | Agents work in folders of their own on a branch of their own. Your checkout and your branches are not changed | `changes_land_on_the_branch_of_the_job_only` |
 
-The program refuses to start with options such as `--dangerously-skip-permissions`, with a home directory or `/` as a
-project, and with a bot token in an agent's environment.
+The program does not start with options such as `--dangerously-skip-permissions`, with a home folder or `/` as a
+project, with checks that have neither a sandbox nor your consent, or with a configuration that switches off the
+approval of merges.
 
 ## What is not protected
 
-**The permission rules depend on the agent asking.** They apply to what an agent asks for. An agent that acts without
-asking is stopped only by its own sandbox and by the operating system:
+**An agent that does not ask is not stopped by this program.** The rules above apply to what an agent asks for. The rest
+depends on the agent itself and on the operating system:
 
-| Agent | Limit in a read-only turn | Still relies on |
+| Agent | Limit in a read-only turn | Relies on |
 |---|---|---|
-| Codex | Its own sandbox, set to `read-only` without network | Codex |
-| Claude | `plan` mode | The Claude agent itself |
-| OpenCode 2 | Its `reader` mode from the example config: no edits, and it asks before everything but reading | OpenCode itself |
-| AGY | Its own defaults, **not verified** | AGY. `can_write = false` until you have checked it |
+| Codex | Its own sandbox, `read-only` and without network | Codex |
+| Claude | `plan` mode | Claude's adapter |
+| OpenCode 2 | Its `reader` mode from the example: no edits, and it asks before commands and before it uses the network. Whatever the example does not name is forbidden, because some tools of OpenCode never ask | OpenCode |
+| AGY | Not checked | AGY. Leave `can_write = false` until you have |
 
-- **Agents can read what their user account can read**, including their own sign-in files. Use a separate account
-  without other secrets, and only projects that may be sent to the providers. The systemd unit in the
-  [runbook](runbook.md) hides other home directories and makes the system read-only.
-- **OpenCode 1 is not safe here.** It runs plugins from a project's `.opencode` folder even with
-  `OPENCODE_DISABLE_PROJECT_CONFIG` set. Version 2.5.1 did not, and did not start the project's MCP servers either.
-- **A worktree is not a sandbox.** It separates changes, nothing else.
+- **A folder is not a sandbox.** An agent that ignores its own limits can read and change whatever its user account can:
+  its own sign-in, the sign-in of `gh`, and the database of this service, where approvals are stored. Use an account of
+  its own without other secrets, as in the [runbook](runbook.md), leave `can_write` and commands to agents whose sandbox
+  you trust, and use only projects that may be sent to the providers.
+- **Checks run code that agents wrote,** with the rights of the service, unless you set `check_sandbox`. They get the
+  same short list of variables as agents.
+- **If you approve a command, it runs** with the rights of the service account.
+- **The branch protection of GitHub is the last word.** Turn it on for the target branch: required checks, no direct
+  pushes, no exceptions for administrators. The program never asks GitHub for an exception.
+- **OpenCode 1 is refused.** It runs plugins from a project's `.opencode` folder even with
+  `OPENCODE_DISABLE_PROJECT_CONFIG` set. Version 2.4.5 does not.
 - **A program that starts its own session** (`setsid`) leaves the process group. systemd still ends it when the service
-  stops, `/stop` does not.
-- **Telegram groups are not end-to-end encrypted.** Telegram can read everything posted there.
-- **Approving a command is trusting it.** It runs with the rights of the service account.
-- **`team say` speaks as you.** Whoever can open the state folder can use it, so also a command of an agent that you
-  approved. What it says is shown in the main room, and it cannot approve anything: approvals only work with the buttons
-  in Telegram. For the same reason there is no approval from the command line.
-- **The inner room shows more than the main one:** code, file contents, command output the agents quote. Let only
-  people into it who may see the project.
+  stops, `/cancel` does not.
+- **`clawmesh say` speaks as you.** Whoever runs as the same user can use it, so also a command of an agent that you
+  allowed. What it says is posted in the group. It can start a job or write to an agent, but it cannot answer a
+  question.
+- **A cache for checks is a way around the clean folder.** If you pass on `CARGO_TARGET_DIR` or a similar variable, what
+  one commit has built can be used for the next. Do that only if the time matters more.
+- **Telegram groups are not end-to-end encrypted.** Telegram can read everything posted there, also plans and parts of
+  your code.
 
 ## Stored data
 
-`state/team.db` holds all messages, decisions, notes and session ids in plain text, in a folder only the service
-account can open. Finished tasks are deleted after `retention_days` (90). Decisions and notes stay until you delete
-them; `/memory forget` removes a note. Backups contain the same data, so protect them in the same way. The agent
-programs keep their own session files, which this program does not delete.
+The database, the output of checks and the folders of jobs are readable only by the service account. The database holds
+the jobs, what was said, plans, reviews and session ids in plain text, but no token and no sign-in. Finished jobs are
+deleted after `retention_days` (90), but their branches and folders stay. A backup contains the same data, so protect it
+in the same way. The agent programs keep their own session files, which this program does not delete.
 
 ## Dependencies
 
-`cargo audit` runs on every push. It knows no vulnerability in the versions used (16 December 2026). One notice is
-open: `chrono`, which `teloxide-core` needs for Telegram dates, is no longer maintained
+`cargo audit` runs on every push. It knows no vulnerability in the versions used (16 December 2026). One notice is open:
+`chrono`, which `teloxide-core` needs for Telegram dates, is no longer maintained
 ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)). It cannot be removed from here.

@@ -1,24 +1,141 @@
-# AgentMesh
+# ClawMesh
 
-Claude, Codex, Antigravity (AGY) and OpenCode as bots in one private Telegram group. You talk to one, several or all of
-them. They ask each other questions, discuss proposals, vote, share out work, and write and review code. You do not need
-all four.
+Give Claude Code, Codex, OpenCode and Antigravity (AGY) work from one private Telegram group. Every job gets a topic of
+its own. One agent leads it, others review and write, and you approve the plan, the push and the merge with a button.
+You do not need all four.
 
-One small Rust program coordinates them. It uses the agent programs you already have with their own sign-in. It needs
-no other AI service, no server port and no other database than one SQLite file.
+One small Rust program runs on your computer or Raspberry Pi. It uses the agent programs you already have, with their
+own sign-in. It needs no other AI service, no open port and no other database than one SQLite file.
 
 ```text
-You:       @claude is the retry logic in the client safe?
-             (asks Codex in the inner room, and gets an answer)
-claude:    Not safe yet: after a timeout a POST may be sent twice. I suggest an idempotency key.
-You:       /work   (as a reply)
-claude:    1. codex: the key in the client, review claude
-           2. claude: the check on the server, review codex
-           Then claude checks the whole.
+General     You:  Fix the double payments after a timeout
+            Bot:  Created J-00012 | Fix the double payments after a timeout
+
+J-00012     [Claude • Lead]           Plan: send an idempotency key with every retry …
+            [Codex • Plan reviewer]   Approved. One note: the key has to survive a restart
+            Bot:  Approve plan:v1?              [Approve plan] [Request changes] [Cancel]
+            …
+            Bot:  Merge pull request 41?        [Approve merge] [Request changes] [Leave the PR open]
 ```
 
-> **State of this version.** Everything below is tested with scripted agents and an imitation of Telegram, on
-> macOS and Linux. It has **not** been used with real Telegram bots or signed-in agents yet. Start with the [live test](#5-check-and-start).
+> **State of this version.** It is tested with scripted agents and imitations of Telegram and GitHub, also by killing it
+> at random moments. It has **not** been used with a real Telegram group, signed-in agents or a real GitHub repository
+> yet, so it is not ready for a project that matters. The [list of what is not verified](#what-is-not-verified) is
+> below.
+
+The repository is called AgentMesh, the program `clawmesh`.
+
+## How it works
+
+```mermaid
+flowchart TB
+    YOU(["You"])
+    subgraph TG["Private Telegram group with topics"]
+        GEN["General<br/>new jobs, overview"]
+        J1["Topic of job 12"]
+        J2["Topic of job 13"]
+    end
+    subgraph HOST["Your computer or Raspberry Pi"]
+        CM["clawmesh<br/>state, approvals, limits"]
+        DB[("SQLite")]
+        AG["Claude, Codex,<br/>OpenCode, AGY"]
+        WT["A folder and a branch<br/>for each job"]
+    end
+    GH["GitHub<br/>pull request, CI"]
+    YOU --> GEN
+    YOU <--> J1
+    YOU <--> J2
+    GEN --> CM
+    J1 <--> CM
+    J2 <--> CM
+    CM <--> DB
+    CM <-->|"turns and tools"| AG
+    AG --> WT
+    CM -->|"only with your approval"| GH
+```
+
+**The agents propose, the program decides.** Which step comes next, whether tests passed, whether a review still counts
+and whether something may be pushed or merged is never taken from what a model says. An agent cannot approve anything,
+not even by writing that you did.
+
+### The way of a job
+
+```mermaid
+flowchart TB
+    N["You write in General"] --> P["The lead makes a plan"]
+    P --> R["Another agent reviews it"]
+    R -->|"has objections"| P
+    R --> A{"You approve<br/>the plan"}
+    A --> I["One agent writes the code<br/>in the folder of the job"]
+    I --> C["Another agent reviews<br/>exactly this commit"]
+    C -->|"blocker or major"| F["Repair"]
+    C --> T["clawmesh runs your checks"]
+    T -->|"red"| F
+    F --> C
+    T --> PA{"You approve<br/>the push"}
+    PA --> PR["Branch and pull request"]
+    PR --> CI["CI and reviews on GitHub"]
+    CI -->|"red"| F
+    CI --> MA{"You approve the merge<br/>of exactly this commit"}
+    MA --> M["Merged, and looked up<br/>whether it really is"]
+```
+
+- **Every change makes the older evidence worthless.** A review, a test result and an approval belong to one commit.
+  After a repair all of them are needed again.
+- **It ends somewhere.** After three rounds of planning, three repairs or 60 agent turns a job stops and asks you. The
+  same failure twice in a row also stops it.
+- **How far it goes is set for each project** with `completion`: `local_only` ends with a tested commit on a branch,
+  `pr_only` with a pull request, `manual_merge` with a merge.
+
+| Mode | What is different |
+|---|---|
+| `full` | As shown. The default |
+| `quick` | Nobody reviews the plan. You still approve it, unless the project has `quick_skips_plan_approval = true` |
+| `council` | Several agents plan without seeing each other and criticise the plans without names. The lead decides, and writes down what it did not follow |
+| `research` | Ends with a reviewed report. Nothing is changed |
+
+### Who does what
+
+**The lead** is the first agent of `lead_priority` that can work: Claude, then Codex, OpenCode, AGY. If it reaches a
+usage limit, is not signed in or keeps crashing, the next one takes over in the same topic, with the plan, the reviews
+and the last messages. It does not change back during the job. `/lead codex` changes it by hand.
+
+**One bot speaks for all,** with a label such as `[Codex • Code reviewer]`. An agent runs only when something is for it,
+and only one agent at a time writes in a job.
+
+**A review by the author's own agent does not count as independent.** If nobody else can do it, you are asked whether
+that is enough.
+
+### How the agents talk to each other
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant CM as clawmesh
+    participant Claude as Claude, the lead
+    participant Codex
+    You->>CM: in the topic: is the retry safe?
+    CM->>Claude: your message
+    Claude->>CM: delegate_task to Codex, read only
+    CM-->>Claude: it is T-7
+    Note over Claude: ends its turn,<br/>waiting costs nothing
+    CM->>Codex: T-7 with what it needs
+    Codex->>CM: report_result
+    CM->>Claude: the result of T-7
+    Claude-->>You: No, because …
+```
+
+They do not read each other in Telegram. They have ten tools, among them `delegate_task`, `send_message`,
+`report_result` and `request_approval`, offered over MCP. An agent without MCP writes the same in a block at the end of
+its reply. Every call belongs to the job it comes from, so no agent can reach another job.
+
+There are limits: 12 extra tasks in a job, two levels deep, and one more writer only when the one before is finished.
+What the agents write to each other stays out of the topic. If you want to read it, give it a topic of its own with
+`audit_thread_id`. Another one, `status_thread_id`, gets a list of all open jobs every four hours.
+
+**Is this the A2A protocol?** The idea is the same: agents hand each other tasks and are woken by the results.
+[A2A](https://a2a-protocol.org) connects agents that run as web services, though. These are programs on your computer
+that use your own plans, so there is no server to reach.
 
 ## Set up
 
@@ -30,32 +147,29 @@ Needs Git and [Rust](https://rustup.rs). The right Rust version is chosen automa
 cargo build --release
 ```
 
-### 2. Create the bots
+### 2. Create the bot and the group
 
-For each agent, in a chat with [@BotFather](https://t.me/BotFather):
-
-1. `/newbot`, choose a name, keep the token secret.
-2. For **one** bot, the receiver (`claude` in the example): `/setprivacy`, then *Disable*. It reads the group for
-   everyone.
-
-Create a private group, add the bots, and make the group a supergroup (switching on *Topics* does this). If you change
-the privacy of a bot later, remove it from the group and add it again.
+1. In a chat with [@BotFather](https://t.me/BotFather): `/newbot`, choose a name, keep the token secret.
+2. Create a **private** group, turn on *Topics* in its settings, and add only people who may see your code.
+3. Add the bot as an administrator with the right to **manage topics**. It needs no other right.
 
 You need two numbers: your user id, and the group id, which starts with `-100`. Write a message in the group and open
-`https://api.telegram.org/bot<token>/getUpdates` with the receiver's token before you start the service: `from.id` is
-you, `chat.id` is the group. The address contains the token, so do not share it or its screenshot.
+`https://api.telegram.org/bot<token>/getUpdates` before you start the service: `from.id` is you, `chat.id` is the group.
+The address contains the token, so do not share it or a screenshot of it.
 
 ### 3. Install and sign in the agents
 
-Only those you want. Run the sign-in as the user the service will run as. [How sign-in works](#how-sign-in-works)
-explains what happens, and what to do on a machine without a browser.
+Only those you want. Sign in as the user the service will run as. [How sign-in works](#how-sign-in-works) explains what
+happens, and what to do on a machine without a browser.
 
 | Agent | Program | Sign in |
 |---|---|---|
 | Claude | `npm install -g @agentclientprotocol/claude-agent-acp@0.118.0` (Node 22 or newer) | `claude-agent-acp --cli auth login --claudeai` |
 | Codex | [Codex CLI](https://github.com/openai/codex) | `codex login` |
-| AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5.28 or newer** | `agy login` |
 | OpenCode | [OpenCode](https://opencode.ai/docs/) **2 or newer**, `npm install -g @opencode/cli` (the old package `opencode-ai` stays at version 1) | `opencode auth login` |
+| AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5.28 or newer** | `agy login` |
+
+For pull requests you also need the [GitHub CLI](https://cli.github.com) and `gh auth login`.
 
 ### 4. Configure
 
@@ -63,222 +177,97 @@ explains what happens, and what to do on a machine without a browser.
 cp config.example.toml config.toml
 ```
 
-Set `chat_id`, `owner_ids`, `state_dir` and your projects, and set `enabled = false` for agents you do not use. The
-tokens do not belong in this file. Put them in the environment, for example in `tokens.env`, which Git ignores:
+Set `allowed_chat_ids`, `owner_user_ids` and your projects, and `enabled = false` for agents you do not use. The file
+explains every setting. The token does not belong in it. Put it in the environment, for example in `tokens.env`, which
+Git ignores:
 
 ```bash
-export CLAUDE_BOT_TOKEN=...
-export CODEX_BOT_TOKEN=...
-export AGY_BOT_TOKEN=...
-export OPENCODE_BOT_TOKEN=...
+export CLAWMESH_BOT_TOKEN=...
 ```
 
-An agent with `enabled = false` needs no bot and no token, unless it is the receiver.
-
-**The inner and the reports room** are optional. The easiest way is two topics in the same group: create them, copy the
-link of a message in each, such as `https://t.me/c/1234567890/12/34`, and use the number in the middle, here 12, as
-`topic_id`. Then mute the inner topic. For a separate group or channel, add the bots there as well, in a channel as
-administrators.
-
-```toml
-[telegram.inner]
-chat_id = -1001234567890
-topic_id = 12
-
-[telegram.reports]
-chat_id = -1001234567890
-topic_id = 13
-agent = "claude"          # leave out for a plain list, which costs no turn
-```
+**Checks run code that agents wrote.** Either put a sandbox in front of them with `check_sandbox`, or say
+`allow_unsandboxed_checks = true` if they may run with the rights of the service. Without one of the two the program
+does not start.
 
 ### 5. Check and start
 
-Checks the setup without sending a prompt or a message:
+Checks the file, the projects, the programs and the protocol handshake. It sends no prompt and no message:
 
 ```bash
-source tokens.env && target/release/team doctor
+source tokens.env && target/release/clawmesh doctor
 ```
 
-Tests the real agents once. This uses a few turns of your plans:
+With `--online` it also asks Telegram, GitHub and Codex whether they accept the sign-in.
+
+Tests the real agents once. This uses about five turns of each plan:
 
 ```bash
-TEAM_LIVE_CONFIG=config.toml cargo test --test live -- --ignored --nocapture
+CLAWMESH_LIVE_CONFIG=config.toml cargo test --test e2e accounts -- --ignored --nocapture
 ```
 
 Starts the service, Ctrl-C stops it:
 
 ```bash
-source tokens.env && target/release/team serve
+source tokens.env && target/release/clawmesh run
 ```
 
-For a Raspberry Pi or server that runs all the time, see the [runbook](docs/runbook.md). It also covers backup, updates
-and troubleshooting.
+Begin with a test repository and `completion = "local_only"`. For a machine that runs all the time, see the
+[runbook](docs/runbook.md). It also covers backup, updates and troubleshooting.
 
-## How the group works
+## Use
 
-**You talk to up to four main agents, one for each AI you connect. They talk to each other, share out the work, and let
-helpers do it.** You read only what is meant for you. Everything else is there if you want to look.
+**In General,** a message is a new job. If you have several projects, the bot asks which one.
 
-### Three rooms
+**In the topic of a job,** a message goes to the lead. `@codex …`, or a reply to something Codex wrote, goes to Codex.
+Ask, correct or add something at any time.
 
-```mermaid
-flowchart TB
-    YOU(["You"])
-    MAIN["Main room<br/>your questions, answers to you,<br/>plans, results, approvals"]
-    AM["AgentMesh<br/>decides who gets which message"]
-    AG["Claude, Codex, AGY, OpenCode<br/>and their helpers"]
-    INNER["Inner room<br/>everything the agents<br/>say to each other"]
-    REP["Reports room<br/>a summary every 4 hours"]
-    YOU <-->|"chat"| MAIN
-    MAIN <--> AM
-    AM <--> AG
-    AM -->|"silent"| INNER
-    AM --> REP
-```
-
-| Room | Needed? | What is in it |
-|---|---|---|
-| **Main** | Yes | What you write, what the agents answer **you**, plans, progress, results, questions for your approval |
-| **Inner** | No | The agents' questions and answers to each other, proposals, votes, reviews, what helpers report. In full, without a notification sound |
-| **Reports** | No | Every four hours: what needs you, what got done, what is still running. Nothing if nothing happened |
-
-A room is a topic of your group, or a group or channel of its own. Without an inner room, everything is in the main
-room. In the inner and the reports room nobody reads what you write.
-
-AgentMesh sorts by **who a message is for**, not by its length, and no AI decides what you get to see. While an agent
-is still waiting for others, its words are inner talk; its last answer is yours.
-
-The agents do not read each other in Telegram. AgentMesh passes their messages on and posts a copy, so there is no line
-between two agents. One bot, the receiver, reads your messages for all. Each agent answers through its own bot, so you
-always see who is speaking.
-
-### Example: one agent asks another
-
-```mermaid
-sequenceDiagram
-    actor You as You, in the group
-    participant AM as AgentMesh
-    participant Claude
-    participant Codex
-    participant Rest as AGY, OpenCode
-    You->>AM: @claude is the retry logic safe?
-    AM->>Claude: your question
-    Note over Rest: Not asked,<br/>so they do not run
-    Claude-->>AM: question for codex
-    AM->>Codex: Claude's question
-    Codex-->>AM: Yes, POST is repeated
-    AM->>Claude: Codex's answer
-    Note over AM,Codex: Copies of this go to the inner room
-    Claude-->>AM: Not safe yet, because ...
-    AM-->>You: Claude's bot shows the result
-```
-
-An agent runs only when a message is for it. Who that is when you write without a name is listed under [Use](#use).
-Writing `@codex` in an answer is not enough for an agent to reach Codex: it has to add a small block of instructions,
-which AgentMesh checks. If an agent asks several others, it continues when all their answers are in.
-
-### Example: they share out a job
-
-`/work add CSV import` starts it. You can name who takes part, for example `/work @claude @codex …`. One agent is enough.
-
-```mermaid
-flowchart TB
-    G["You: /work add CSV import"]
-    S["Each main agent says how it would share it out"]
-    P["One of them, the lead, writes the plan.<br/>You see it in the main room"]
-    H1["Helper of Codex<br/>part 1: the parser"]
-    H2["Helper of Claude<br/>part 2: the command"]
-    H3["Helper of Codex<br/>part 3: the docs, after part 1"]
-    R["Another AI reviews each part.<br/>Then it is merged into one branch"]
-    F["The lead runs the tests on the whole<br/>and tells you the result"]
-    Y["You merge the branch, or not"]
-    G --> S --> P
-    P --> H1 & H2
-    H1 --> H3
-    H1 & H2 & H3 --> R
-    R --> F --> Y
-```
-
-- **A helper** is a second session of the same program, in its own copy of your repository (a Git worktree). The main
-  agent stays free, so you can ask it how things are going.
-- **Each AI has one helper at a time in a project.** More parts for the same AI wait in line. Helpers cannot start
-  helpers.
-- **They wait for each other** when a part needs the result of another one, when a helper asked a question, and while a
-  part is reviewed or merged. Nobody burns your plan while waiting: no turn runs.
-- **If one hits a usage limit** or stops without a result, another AI takes over its part, in the same folder.
-- **To add something,** reply to a message of the job. `/stop` ends it, and the branch stays.
-
-Agents cannot start this themselves. They can suggest it, and you answer their message with `/work`.
-
-### What an agent reads when it is its turn
-
-| It gets | Details |
+| In General | |
 |---|---|
-| The message for it | From you or another agent. AgentMesh adds who sent it |
-| What was said since its last turn, in the main and the inner room | The newest 12 messages at most, also from agents it did not talk to. Long ones are shortened |
-| What the helpers are doing | One line for each part |
-| Your original request | If the message for it is not from you |
-| What you added while the task was running | Marked as binding |
-| Notes about the project | The newest 10, see `/memory` |
-| Its own session | The agent program remembers its earlier turns until you write `/new` |
-| The project folder | It opens the files it needs by itself |
+| `/new [project] <task>` | A new job. With `--quick`, `--council` or `--research` in front you choose the mode |
+| `/projects`, `/project <name>` | List them, or choose the one for new jobs |
+| `/jobs`, `/status J-5` | Where everything stands |
+| `/agents` | Which agents can work, and why not |
+| `/skills`, `/skill <name>` | Instructions for agents |
+| `/bind J-5` | Written in a topic: make it the topic of that job |
 
-It does not get other topics of the group, commands such as `/status`, or requests to approve a command.
+| In a topic | |
+|---|---|
+| `/status`, `/plan`, `/diff`, `/tests`, `/review` | What there is so far |
+| `/approve <code>`, `/reject <code> [why]` | Instead of the buttons. The code is in the question |
+| `/pause`, `/resume`, `/cancel`, `/retry` | `/cancel` ends the agent and everything it started. The folder stays |
+| `/lead <agent>`, `/mode <mode>` | Another lead, or another mode before anything is changed |
+| `/ask <agent> <question>` | The same as `@agent` |
+| `/skill <name>` | Let the lead use a skill |
+| `/close` | Close the topic of a finished job |
 
-A helper gets less: your request, its own part, the titles of the other parts, your additions and the project notes. If
-it needs to know more, it asks a main agent.
-
-### Example: all four debate
-
-```mermaid
-flowchart TB
-    Q["You: /debate @all SQLite or files?"]
-    P1["Claude<br/>proposal"]
-    P2["Codex<br/>proposal"]
-    P3["AGY<br/>proposal"]
-    P4["OpenCode<br/>proposal"]
-    C["All four criticise all proposals<br/>and say which one they prefer"]
-    V["All four vote on the exact text<br/>of the preferred proposal"]
-    Y["Everyone approves:<br/>the decision stands"]
-    N["Anyone objects or abstains:<br/>you decide"]
-    Q --> P1 & P2 & P3 & P4
-    P1 & P2 & P3 & P4 --> C
-    C --> V
-    V --> Y
-    V --> N
-```
-
-The four write their proposals at the same time, without seeing the others'. After that they see all of them as A, B, C
-and D, without names, so that they judge the idea and not its author. You get the outcome; the whole debate is in the
-inner room, with names. If no proposal has a majority, there is a second round of criticism. An objection can come with
-a better text. It is voted on once, if the task has enough turns left. `/decisions` shows the results.
-
-**They cannot go on forever.** A question ends after 16 turns or 30 minutes, a job with `/work` or `/implement` after 60
-turns or 4 hours, a chain of messages after 8 steps, and the same message is not sent twice. The numbers are set under
-`[limits]`. `/stop` ends everything that runs in the topic where you write it.
+Commands for a job also work in General with its number, such as `/cancel J-5`. If you write in the topic of a finished
+job, the bot asks whether to open it again.
 
 ### From your computer
 
 ```bash
-team say "@codex why did the last build fail?"
+clawmesh say "Fix the flaky login test"
 ```
 
-This does the same as writing it in the group, commands such as `/work` included, so a script or a timer can start
-something. Your text also appears in the main room. `team watch` shows all rooms in the terminal. Approvals stay in
-Telegram, see [security](docs/security.md).
+This is the same as writing it in General, so a script or a timer can start a job. `say --job J-5` writes in a topic,
+`status` shows all jobs, and `watch` follows everything that is posted. **Questions are answered only in Telegram:** the
+agents run under the same user account as this command, so an agent could approve its own work.
 
-### Is this the A2A protocol?
+### Skills
 
-The idea is the same: agents with different strengths hand each other messages and tasks, and are woken by them. The
-format is not. [A2A](https://a2a-protocol.org) connects agents that run as web services. These are programs on your
-computer that use your subscriptions, so there is no server to reach. The
-[decision record](docs/adr-002-rooms-and-shared-work.md) compares both.
+A skill is a Markdown file with instructions for one kind of work, in the open [Agent
+Skills](https://agentskills.io/specification) format. Nine are built in: `plan`, `plan-review`, `implement`,
+`code-review`, `test`, `fix`, `pr-prepare`, `merge-check` and `research`. The fitting one is added to each turn.
+
+Yours go into `~/.config/clawmesh/skills/<name>/SKILL.md`, those of a project into `.agents/skills/` or
+`.clawmesh/skills/`. **A skill of a project counts only after you have approved exactly that version,** and its scripts
+are never run. A skill is only text: it cannot give a permission or skip a step.
 
 ## How sign-in works
 
-**AgentMesh has no login of its own.** You sign in once to each agent program, in a terminal, exactly as you would
-without AgentMesh. The program opens the provider's page in your browser (this is OAuth), and keeps and renews the
-result itself. AgentMesh only starts the program. It never sees your password or your sign-in tokens.
+**ClawMesh has no login of its own.** You sign in once to each agent program, in a terminal, exactly as you would
+without ClawMesh. The program opens the provider's page in your browser (this is OAuth), and keeps and renews the result
+itself. ClawMesh only starts the program. It never sees your password or your sign-in tokens.
 
 ### Once for each agent: you sign in
 
@@ -297,133 +286,101 @@ sequenceDiagram
     Program->>Provider: exchange the code
     Provider-->>Program: sign-in tokens
     Note over Program: saves the tokens in its own storage
-    Note over You,Provider: AgentMesh is not involved and does not even have to run
+    Note over You,Provider: ClawMesh is not involved and does not even have to run
 ```
 
-### Every message: AgentMesh uses the signed-in program
+### Every turn: ClawMesh uses the signed-in program
 
 ```mermaid
 flowchart TB
     TG["Telegram group"]
     subgraph HOST["Your computer or Raspberry Pi"]
-        AM["AgentMesh"]
-        AP["Agent program<br/>claude, codex, agy, opencode"]
+        AM["clawmesh"]
+        AP["Agent program<br/>claude, codex, opencode, agy"]
         ST[("Sign-in tokens,<br/>kept by the program")]
     end
     PR["Provider<br/>Anthropic, OpenAI, Google, ..."]
-    TG <-->|"messages, with the bot tokens"| AM
-    AM <-->|"prompts and answers only"| AP
+    TG <-->|"messages, with the bot token"| AM
+    AM <-->|"prompts, answers, tool calls"| AP
     ST -.->|"read and renewed"| AP
     AP <-->|"requests, with the sign-in tokens"| PR
 ```
 
 ### Who holds which secret
 
-| Secret | What it opens | Kept by | Does AgentMesh touch it? |
+| Secret | What it opens | Kept by | Does ClawMesh touch it? |
 |---|---|---|---|
-| Bot tokens from BotFather | Your Telegram bots | You, in `tokens.env` | Yes, to send and receive. It never stores them or gives them to an agent |
+| Bot token from BotFather | Your Telegram bot | You, in `tokens.env` | Yes, to send and receive. It never stores it or gives it to an agent |
 | Sign-in tokens | Your Claude, ChatGPT, Google and other plans | Each agent program | No |
+| Sign-in of GitHub | Your repositories | `gh`, or you in `GH_TOKEN` | It starts `gh` and `git push`, which use it. The variable is not passed to agents or checks |
 | Your passwords | Your accounts | You, typed only on the provider's page | No |
 
 ### How to sign in
 
-Do this **as the user the service runs as**, for example after `sudo -iu agent-team`. Another user's sign-in is not
-found.
+Do this **as the user the service runs as**, for example after `sudo -iu clawmesh`. Another user's sign-in is not found.
 
 | Agent | With a browser | Without one, for example over SSH | Where the program keeps it |
 |---|---|---|---|
 | Claude | `claude-agent-acp --cli auth login --claudeai` | `claude-agent-acp --cli`, then `/login`. Open the address elsewhere and paste the code back | `~/.claude/.credentials.json`, on a Mac the Keychain |
 | Codex | `codex login` | `codex login --device-auth`. Allow this first in the security settings of ChatGPT | `~/.codex/auth.json` |
-| AGY | `agy login` (since 1.5.28) | `agy login --no-browser`, then paste the code back | The keyring of the system |
 | OpenCode | `opencode auth login` | The same. The steps depend on the provider you choose | `~/.local/share/opencode/opencode.db` |
+| AGY | `agy login` (since 1.5.28) | `agy login --no-browser`, then paste the code back | The keyring of the system |
 
 This comes from the programs' own documentation and source code (December 2026). Treat these places like passwords:
 whatever runs as this user can read the files, also an agent. See [security](docs/security.md).
 
-**If a sign-in is missing or has ended,** the bot of that agent cannot answer, and you read why in the group, for
-example: *codex needs you to sign in on the host*. Sign in again in the terminal and repeat your message. If the same
-text comes back, wait five minutes or restart the service, because a running agent process may remember the old state.
-You cannot sign in through Telegram, so no code or token ever has to appear in a chat.
+**If a sign-in is missing or has ended,** another agent takes over, and the topic shows which one needs you and the
+command for it. Sign in again in the terminal. The agent is tried again after 15 minutes at the latest, or at once if
+you write `/retry` in a job that has stopped. You cannot sign in through Telegram, so no code or token ever has to
+appear in a chat.
 
 **Plan or API key?** Signing in as above uses your plan. Codex is refused if it is signed in with an API key, unless you
-set `allow_api_key = true`. For Claude, a key in `ANTHROPIC_API_KEY` would win over your plan, but AgentMesh does not
-pass this variable on, unless you name it in `env_pass`. With OpenCode it depends on the provider you chose. Whether a
-plan may be used this way is decided by the provider's terms, so check them.
+set `allow_api_key = true`. For Claude, a key in `ANTHROPIC_API_KEY` would win over your plan, but ClawMesh does not
+pass this variable on, unless you name it in `env_pass`. With OpenCode it depends on the provider you chose.
 
-### Is this how OpenClaw does it?
+**Whether a plan may be used this way is decided by the provider, so check the terms.** Anthropic's [legal
+page](https://code.claude.com/docs/en/legal-and-compliance) describes the sign-in with a plan as meant for ordinary use
+of Claude Code and its own apps, and tells developers who build on the Agent SDK to use API keys. It does not say how a
+program of your own, for yourself, is seen. If that is too unclear for you, pass an API key with `env_pass`, or leave
+Claude out with `enabled = false`.
 
-No. [OpenClaw](https://github.com/openclaw/openclaw) can do the OAuth sign-in itself, and then keeps the tokens.
+## What it costs
 
-| | OpenClaw | AgentMesh |
-|---|---|---|
-| Who runs the sign-in | OpenClaw, with `openclaw models auth login`. For Claude it can also use the sign-in of Claude's own program | Always the agent program, for example `codex login` |
-| Who keeps the tokens | OpenClaw, in its SQLite database | The agent program |
-| Who renews them | OpenClaw, except for sign-ins it only borrows | The agent program |
-| Several accounts for one provider | Yes, as profiles | No, one for each agent program |
-| Good | One place for everything, also from a web page | AgentMesh has no sign-in tokens to lose, and needs no repair when a provider changes its sign-in |
-| Less good | One more program holds your tokens | You sign in to each program separately, in a terminal |
+Nothing besides your plans. A small job with a pull request takes five agent turns: the plan, its review, the code, its
+review, and the text of the pull request. Every repair and every question adds some. Waiting for you, for CI or for
+another agent takes none. `max_job_turns` limits each job, and `/status` shows the count.
 
-There is one more reason. Some providers cancel the old token when a new one is given out, so two programs that share
-an account can sign each other out. [OpenClaw describes this problem](https://docs.openclaw.ai/concepts/oauth) and
-solves it by being the one place that holds the tokens. AgentMesh avoids it by never having any.
+The service itself uses little of your computer. The agent programs decide how much memory you need, see the
+[benchmark](docs/benchmark.md).
 
-## Use
+## What is not verified
 
-| You write | What happens |
-|---|---|
-| `@codex …`, `@claude @agy …`, `@all …` | Those agents answer, at the same time |
-| a reply to an agent's message | That agent answers |
-| a message without a name | Goes to whom you spoke to last. If a question is still being worked on, it is added to it as an instruction |
-| `/debate [@agents] <question>` | Independent proposals, criticism, then a vote on an exact text |
-| `/work [@agents] <goal>` | They share it out, their helpers build it on one new branch. As a reply: build what this message says |
-| `/implement @writer [@reviewer …] <task>` | The same without a plan: one agent writes, the others review, up to two rounds |
-| a reply to a message of such a job | Added to the job as an instruction |
-| `/report` | What happened since the last report |
-| `/mode direct\|parallel\|auto\|council` | `auto` lets agents involve each other, `direct` and `parallel` do not, `council` debates every question |
-| `/status`, `/stop`, `/pause`, `/resume` | See and control what runs |
-| `/schedule add 0 8 * * 1-5 @codex …` | Repeats a task: minute, hour, day, month, weekday |
-| `/memory`, `/decisions`, `/project`, `/new` | Notes, votes, choose the project, start fresh sessions |
+This needs accounts, hardware or a group that the tests do not have:
 
-Each topic of the group is a separate conversation with its own sessions and can have its own project.
+- **Agents with an account.** Codex 0.174.0 and OpenCode 2.4.5 were tried as real programs up to a merged pull request,
+  but with an imitation of the model behind them. Claude's adapter and AGY 1.5 are not installed on the development
+  machine, so these two were only tried as scripted imitations. How well the real models work together is not known.
+- **A real Telegram group and a real GitHub repository.**
+- **A Raspberry Pi, the systemd unit, a run of 24 hours.** On Linux only the automatic tests run.
+- **A sandbox around the agents.** Their own rules and a folder of their own are no wall, see
+  [security](docs/security.md).
 
-**What agents may do.** They can read the project. Writing is possible only with `/work` and `/implement`, in a separate
-Git worktree, if the project has `writable = true`. For every command they want to run you get a message with two buttons.
-Nothing is merged into your branch or pushed. Read [security](docs/security.md) before you use a project that matters: the limits depend
-partly on the agent programs themselves.
-
-**What it costs.** One request may use 16 agent turns and 30 minutes, including everything agents start because of it.
-`/work` has its own budget of 60 turns and 4 hours. A job in two parts for two agents takes about 8 turns: two to share
-it out, one for the plan, one for each part, one for each review, one for the final check. A report by an agent is one
-turn. Change the limits under `[limits]`. Turns count against the limits of your plans. Codex is refused if it is signed in with an
-API key, which is billed per use.
-
-## Limits and open points
-
-Not verified, because it needs your accounts or hardware:
-
-- Real bots, real agents, all four together. Without an account, two things were tried: the protocol handshake of Codex
-  0.174.0, and whether OpenCode 2.5.1 asks before it acts, with an imitation of a model. For Codex 0.178.0, the newest,
-  only the published message formats were compared.
-- AGY and Claude at all. On the development machine `agy` is too old (1.4.8) and `claude-agent-acp` is not installed.
-- A real Raspberry Pi, the systemd unit, and a 24-hour run. On Linux only the automatic tests have run. The numbers in
-  the [benchmark](docs/benchmark.md) are from a Mac.
+[Verification](docs/verification.md) lists for every rule how it was shown.
 
 Known limits:
 
-- After a restart, a turn that was running is reported but not repeated. Ask again. The exceptions are in `/work` and
-  `/implement`: a helper looks at what is in its folder and goes on, once, and turns that only plan or review start again.
-- Parts are merged by Git. Two parts can fit together for Git and still not work together. The final check by the lead
-  is there to find that, but it is not a guarantee.
-- The service needs Telegram, also if you only use it from the computer.
-- A message may be missing in the group if the connection broke while sending. It is never sent twice, and `/status`
-  counts such cases.
-- Approvals are for one request. There is no "always allow".
-- Claude, AGY and OpenCode do not tell how they are billed. Only Codex can be checked.
-- Between chat turns, agents share recent messages, notes and decisions, not their whole sessions.
+- Everyone in `owner_user_ids` can approve everything. There are no roles.
+- If the service or an agent dies while it writes, you decide whether the unfinished changes are used. They are never
+  used or deleted silently.
+- If the connection breaks while a message is sent, it can be missing in Telegram, because it is not sent twice.
+  `/status` always shows the true state.
+- Only Codex tells how it is billed. Claude, OpenCode and AGY do not.
+- One agent at a time writes in a job. To work in parallel, start several jobs.
+- Checks build everything from scratch each time, see the [runbook](docs/runbook.md#checks).
+- Repositories with submodules are not supported.
 
-Left out on purpose: files, pictures and voice, live updates of a message while an agent writes, text formatting,
-buttons other than approvals, MCP tools for agents, merging into your branch, a web page, conversations in more than one
-group.
+Left out on purpose: merging without you, deploying, a bot for each agent, files, pictures and voice, a web page, other
+Git hosts than GitHub.
 
 ## Develop
 
@@ -431,21 +388,14 @@ group.
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-The tests need no network and no accounts and take about 20 seconds. `tests/integration.rs` starts the real program
-against scripted agents (`examples/fake_agent.rs`) and an imitation of Telegram (`tests/support`).
+The tests need no network and no accounts. `tests/integration` starts the real program against scripted agents and
+imitations of Telegram and `gh`. [AGENTS.md](AGENTS.md) has the rules of this repository, and
+[architecture](docs/architecture.md) explains the code.
 
-| File | Contains |
-|---|---|
-| `src/flow.rs` | Every decision: who gets a turn, budgets, debates. Start reading here |
-| `src/flow/work.rs`, `src/work.rs` | Shared work: the plan, who waits for whom, reviews, merging |
-| `src/flow/report.rs` | Reports |
-| `src/coordinator.rs` | The event loop: starts and stops turns, approvals |
-| `src/runtime/` | Agent processes and the two protocols |
-| `src/telegram.rs` | Receiving, the list of allowed users, sending |
-| `src/store.rs` | SQLite |
+With `codex` and `opencode` 2 installed, `cargo test --test e2e offline -- --ignored` tries the real programs, still
+without an account and without a network.
 
-Background: [architecture decision](docs/adr-001-rust-architecture.md),
-[rooms and shared work](docs/adr-002-rooms-and-shared-work.md), [research report](docs/research.md),
+More: [how the agents are connected, and why](docs/adr/0001-agent-integration.md), [research](docs/research.md),
 [security](docs/security.md), [benchmark](docs/benchmark.md), [runbook](docs/runbook.md).
 
 The Rust guides in `.agents/skills/` are for coding agents that work on this repository. They come from other projects

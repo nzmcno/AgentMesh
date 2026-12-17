@@ -1,8 +1,9 @@
-//! Coordinator for a private Telegram group of coding agents.
+//! ClawMesh: a local control plane for coding agents, one Telegram topic per
+//! job.
 //!
-//! One process owns everything: Telegram I/O, routing, budgets, decisions and
-//! the agent subprocesses. SQLite is the only durable state. See
-//! `docs/adr-001-rust-architecture.md` and `docs/adr-002-rooms-and-shared-work.md`.
+//! One process owns everything: Telegram, the state of every job, the agent
+//! processes, the approvals and everything done to Git or GitHub. Agents only
+//! propose; what counts is decided here. See `docs/architecture.md`.
 
 // Nothing an agent or Telegram sends may end the program.
 #![cfg_attr(
@@ -17,18 +18,18 @@
     )
 )]
 
-pub mod actions;
+pub mod agents;
 pub mod config;
-pub mod coordinator;
-pub mod council;
 pub mod doctor;
-pub mod flow;
-pub mod model;
-pub mod prompt;
+pub mod domain;
+pub mod messaging;
+pub mod orchestration;
+pub mod policy;
 pub mod redact;
-pub mod runtime;
-pub mod scheduler;
-pub mod store;
+pub mod service;
+pub mod sessions;
+pub mod skills;
+pub mod storage;
 pub mod telegram;
-pub mod work;
+pub mod verification;
 pub mod workspace;

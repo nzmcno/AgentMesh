@@ -6,144 +6,169 @@ Build on the machine itself or on one with the same processor: `cargo build --re
 system.
 
 ```bash
-sudo useradd --system --create-home --home-dir /var/lib/agent-team --shell /bin/bash agent-team
+sudo useradd --system --create-home --home-dir /var/lib/clawmesh --shell /bin/bash clawmesh
 ```
 
 ```bash
-sudo install -m 755 target/release/team /usr/local/bin/team
+sudo install -m 755 target/release/clawmesh /usr/local/bin/clawmesh
 ```
 
 ```bash
-sudo install -d -m 750 -o root -g agent-team /etc/agent-team
+sudo install -d -m 750 -o root -g clawmesh /etc/clawmesh
 ```
-
-On a machine with 4 GB of memory or less, set `max_live_processes = 2` and a short `idle_timeout_secs`. An idle OpenCode
-process alone took up to 835 MB in the [benchmark](benchmark.md). `MemoryHigh` below should fit the machine as well.
-
-Put the config in `/etc/agent-team/config.toml` and the tokens in `/etc/agent-team/tokens.env`, one `NAME=value` per
-line. The token file belongs to root with mode 600: systemd reads it, the agents cannot.
-
-Install the agent programs and sign in **as the service user**, for example:
 
 ```bash
-sudo -iu agent-team codex login
+sudo install -m 644 deploy/clawmesh.service /etc/systemd/system/clawmesh.service
 ```
 
-`/etc/systemd/system/agent-team.service`:
+Put the configuration in `/etc/clawmesh/config.toml` and `CLAWMESH_BOT_TOKEN=...` in `/etc/clawmesh/tokens.env`, without
+`export`. The token file belongs to root with mode 600: systemd reads it, the agents cannot. A `GH_TOKEN` for pull
+requests goes there as well, if you do not use `gh auth login`. Give it access to the one repository only.
 
-```ini
-[Unit]
-Description=Agent team
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-User=agent-team
-EnvironmentFile=/etc/agent-team/tokens.env
-# Where the agent programs are installed.
-Environment=PATH=/var/lib/agent-team/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/local/bin/team serve --config /etc/agent-team/config.toml
-Restart=on-failure
-RestartSec=10
-TimeoutStopSec=30
-# Ends everything the agents started, also what left their process group.
-KillMode=control-group
-UMask=0077
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=tmpfs
-PrivateTmp=true
-# The state, and the projects. Git writes worktree data into a project's .git.
-ReadWritePaths=/var/lib/agent-team /srv/projects
-MemoryHigh=2G
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Codex builds its sandbox with user namespaces. If its commands fail under this unit, check
-`journalctl -u agent-team` before loosening anything. This unit has **not been tested on a Linux machine yet**.
+Clone your projects below `/srv/projects` as the service user. Install the agent programs and sign in **as the service
+user**, for example:
 
 ```bash
-sudo systemctl enable --now agent-team
+sudo -iu clawmesh codex login
 ```
+
+On a machine with 4 GB of memory or less, set `max_active_turns = 2` and a short `idle_session_seconds`. An idle
+OpenCode process alone took up to 835 MB in the [benchmark](benchmark.md). `MemoryHigh` in the unit should fit the
+machine as well.
+
+Codex builds its sandbox with user namespaces. If its commands fail under this unit, look at `journalctl -u clawmesh`
+before you loosen anything. The unit has **not been tested on a Linux machine yet**.
+
+```bash
+sudo systemctl enable --now clawmesh
+```
+
+To uninstall: `sudo systemctl disable --now clawmesh`, then delete the unit, `/usr/local/bin/clawmesh`, `/etc/clawmesh`
+and the user with its home folder. Your projects keep the branches `job/…`.
 
 ## Check
 
 | Command | Does |
 |---|---|
-| `team doctor` | Config, state folder, tokens set, programs installed, protocol handshake. Sends no prompt and no message |
-| `team doctor --account` | Also asks Codex whether it uses a ChatGPT plan or an API key |
-| `/status` in the group | Running tasks, what each agent is doing, waiting turns, posts that may be missing |
-| `journalctl -u agent-team` | Log. More detail with `RUST_LOG=debug` |
+| `clawmesh config check` | Reads the file and says what is wrong with it |
+| `clawmesh doctor` | Folders, projects, checks, skills, token set, programs installed, protocol handshake. Sends no prompt and no message |
+| `clawmesh doctor --online` | Also the bot and its rights in the group, your rights on GitHub, and the plan of Codex |
+| `clawmesh status`, `clawmesh status J-5` | The same as `/jobs` and `/status` |
+| `clawmesh watch` | What is posted, then every new message. Ctrl-C ends it |
+| `journalctl -u clawmesh` | Log. More with `RUST_LOG=debug` |
+
+Commands need the same user and the same configuration file:
+
+```bash
+sudo -u clawmesh clawmesh --config /etc/clawmesh/config.toml status
+```
+
+### Test of the programs without an account
+
+Do this after every update of Codex or OpenCode. The real programs do whole jobs, with an imitation of the model behind
+them. They get an empty home folder, so neither your settings nor your sign-in are used. It takes about two minutes,
+because OpenCode repeats a request for over a minute when a limit is reached.
+
+```bash
+cargo build --example fake_agent && cargo test --test e2e offline -- --ignored
+```
 
 ### Live test of the agents
 
-This uses your accounts, about four turns of each plan. It checks an answer, continuing after a restart, that a
-read-only turn cannot write, and cancelling. It works in an empty temporary folder and does not use Telegram.
+This uses your accounts, about five turns of each plan. It checks an answer, a second question, continuing after a
+restart, one of our tools, that a read-only turn cannot write, and cancelling. It works in an empty temporary folder and
+uses neither Telegram nor GitHub.
 
 ```bash
-TEAM_LIVE_CONFIG=config.toml cargo test --test live -- --ignored --nocapture
+CLAWMESH_LIVE_CONFIG=config.toml cargo test --test e2e accounts -- --ignored --nocapture
 ```
 
-Repeat it after updating an agent program. Keep `can_write = false` for an agent that fails the writing check.
+`CLAWMESH_LIVE_AGENTS=codex,opencode` limits it. Repeat it after updating an agent program. Keep `can_write = false` for
+an agent that fails the writing check.
 
-## From the command line
+### First job with Telegram and GitHub
 
-As the service user, also while the service runs:
+Use a test repository with branch protection and a small CI. Go through this once:
 
-| Command | Does |
+1. Two tasks in General give two topics. An answer in one does not appear in the other.
+2. Stop and start the service while a job waits for your approval. The button still works.
+3. Write from another account. Nothing happens.
+4. Let a check fail. The job repairs it and reviews the new commit.
+5. Approve a push and a merge, and compare the commit on GitHub with the one in the question.
+6. Delete a topic. The bot asks in General what to do.
+
+## When a job stops
+
+| The topic says | What to do |
 |---|---|
-| `team say "<text>"` | The same as writing it in the group, commands included. `--topic <id>` for another topic |
-| `team watch` | The newest messages of all rooms, and then each new one. Ctrl-C ends it |
-
-```bash
-sudo -u agent-team team say "@codex summarise the failed build" --config /etc/agent-team/config.toml
-```
-
-If the service is not running, the text is kept and handled at the next start.
+| *no agent can lead this job* | `/agents` shows why. Sign in on the host, or wait for the limit, then `/retry` |
+| *It left unfinished changes on …*, with three buttons | An agent was interrupted while it wrote. Go on from there, or discard what it left |
+| *still not right after 3 rounds of repairs*, or *the same problem came back* | Read `/tests` and `/review`, write what should be done, then `/retry` for one more round |
+| *it has used its 60 agent turns* | `/retry` gives it 30 more |
+| *you did not answer in time* | `/retry` asks again. An approval also ends after `approval_hours` if it was not used until then. A question of the lead goes back to it, and it decides as far as it may |
+| something about GitHub, such as a conflict or a rule | Solve it on GitHub, then `/retry` |
+| *pull request 5 shows commit …, which this job did not make* | Somebody pushed to the branch of the job. Put the branch back and use `/retry`, or finish it on GitHub and end the job with `/cancel` |
+| *it changes files with which the programs of agents can be made to run things* | Look at `/diff` and the folder. `/retry` lets an agent take them out again. If they belong to the job, set `allow_agent_files = true` for the project and restart first |
+| *it has no topic* | `/retry J-5` in General creates another one, `/bind J-5` in a topic takes that one |
+| Nothing, because the topic is gone | General has a question. Let it create another topic, with the button or with `/retry J-5`, or write `/bind J-5` in one you made |
 
 ## Stop
 
-`/stop` ends the tasks of one chat or topic, `/pause` keeps new turns from starting anywhere. `systemctl stop
-agent-team` ends the service and all agents.
+`/pause` stops one job after its current turn, `/cancel` ends it. `systemctl stop clawmesh` ends the service and all
+agents. After a start, reading turns begin again by themselves, and you are asked about a writer that was interrupted.
+If the service was killed, the next start first ends the programs it left running. Messages you sent meanwhile are
+answered; Telegram keeps them for 24 hours. If Git was killed halfway, the next step can wait up to a minute until its
+lock is certainly abandoned.
 
-After a restart, turns that were running are reported as interrupted and **not** repeated. The exceptions are in `/work`
-and `/implement`: a helper goes on, once, after looking at what is in its folder, and turns that only plan or review
-start again. If Git was killed halfway, the next start can wait up to a minute until its lock is certainly abandoned.
-Waiting turns continue, and messages you sent meanwhile are answered (Telegram keeps them for 24 hours).
+`/cancel` during a push or a merge does not interrupt it. If its answer got lost, the program looks once more on GitHub
+and tells you what it found.
 
-`writable`, `can_write` and `enabled` are read at the start. Taking one away also counts for work that is under way.
+## Checks
+
+Each run gets a new folder with exactly the commit, and the folder is deleted afterwards; the output stays in
+`artifact_dir`. So everything is built from scratch. On a small computer, two variables in `check_env_pass` save time if
+they are set for the service: `CARGO_HOME` keeps downloads, `CARGO_TARGET_DIR` also what was built. The second one means
+that a check no longer depends on the commit alone.
+
+## Folders that are left over
+
+The folder and the branch of a job stay, also after a merge, because only you know whether they are still needed.
+Finished jobs can be cleaned up in the project with `git worktree list`, then `git worktree remove <path>` and `git
+branch -d job/J-00005`.
 
 ## Backup and restore
 
 The copy is consistent, also while the service runs. An existing file is not overwritten.
 
 ```bash
-sudo -u agent-team team backup /var/lib/agent-team/backup-$(date +%F).db --config /etc/agent-team/config.toml
+sudo -u clawmesh clawmesh --config /etc/clawmesh/config.toml backup /var/lib/clawmesh/backup-$(date +%F).sqlite3
 ```
 
-To restore: stop the service, delete `team.db-wal` and `team.db-shm` in the state folder, put the copy there as
-`team.db`, start the service. The agents' own sessions are not part of the backup. If one is missing, the agent gets a
-summary of the chat instead and you are told.
+To restore: stop the service, delete `state.sqlite3-wal` and `state.sqlite3-shm` next to the database, put the copy
+there as `state.sqlite3`, start the service. The agents' own sessions and the folders of jobs are not part of the
+backup. If a session is missing, the agent gets what is stored about the job instead.
+
+**After restoring an older copy, look at every open job before you approve anything.** The copy does not know what was
+pushed or merged since.
 
 ## Update
 
-Make a backup, replace `/usr/local/bin/team`, restart. The database is upgraded at the start; an older program refuses
-a newer database. Update one agent program at a time and run `team doctor`.
+Make a backup, replace `/usr/local/bin/clawmesh`, restart. The database is upgraded at the start, after a copy has been
+made next to it. An older program refuses a newer database. Update one agent program at a time and run `clawmesh
+doctor`.
+
+**From AgentMesh 0.1:** that was another program with several bots and another database. Nothing is taken over. Finish
+its work first, then set up ClawMesh with a new folder.
 
 ## When something is wrong
 
 | Symptom | Cause and remedy |
 |---|---|
-| Nothing happens when you write | `chat_id` or `owner_ids` is wrong, or privacy mode is on for the receiving bot. After switching it off, remove the bot from the group and add it again |
+| Nothing happens when you write | Wrong `allowed_chat_ids` or `owner_user_ids`, or the bot is not an administrator. `clawmesh doctor --online` tells |
+| The bot answers, but there is no topic | It may not manage topics, or topics are switched off in the group |
 | Log: `TerminatedByOtherGetUpdates` | The same token is used by another program |
-| "needs you to sign in on the host" | Sign in as the service user, not as yourself |
-| "Codex uses a … sign-in, not a ChatGPT plan" | `codex login` with the plan, or accept costs with `allow_api_key = true` |
-| "the agent has no … mode" | The agent program renamed its modes. Adjust `read_only_mode` and `write_mode` |
-| "hit a usage limit" | Wait, or ask another agent. Nothing is retried on its own |
-| "N message(s) may not have reached Telegram" | The connection broke while sending. Look in the chat; the text is in the database |
-| "another instance is using …" | The service is already running |
-| Nothing arrives in the inner or the reports room | Wrong `chat_id` or `topic_id`, or a bot is not in that group. The log names the error, `/status` counts the messages |
-| A helper waits although nothing runs | `/status` says what for. Each agent has one helper at a time in a project |
-| A worktree is left over | Folders of merged parts are removed. The one of the whole job stays, and those of parts that failed: `git worktree list` in the project, then `git worktree remove <path>` |
+| *needs you to sign in on the host* | Sign in as the service user, not as yourself |
+| Codex is refused because of its sign-in | `codex login` with the plan, or accept costs with `allow_api_key = true` |
+| *the agent has no "…" mode* | The agent program renamed its modes. Adjust `read_only_mode` and `write_mode` |
+| *another instance is using …* | The service is already running |
+| CI never starts | The repository has no CI for pull requests. `allow_no_ci = true` accepts that, `required_ci` names what has to run |

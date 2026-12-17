@@ -23,6 +23,8 @@ jobs:
           persist-credentials: false
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # All targets at once, because the integration tests start the scripted
+      # agent, which is an example.
       - run: cargo test --locked
 
   known-vulnerabilities:

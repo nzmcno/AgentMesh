@@ -18,7 +18,22 @@ pub fn register(secret: &str) {
     }
 }
 
-const PREFIXES: [&str; 8] = ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "AKIA", "AIza", "Bearer "];
+const PREFIXES: [&str; 14] = [
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "Bearer ",
+];
 
 pub fn redact(text: &str) -> String {
     let mut out = text.to_owned();
@@ -30,7 +45,30 @@ pub fn redact(text: &str) -> String {
     for prefix in PREFIXES {
         out = mask_after(&out, prefix);
     }
-    mask_bot_tokens(&out)
+    mask_private_keys(&mask_bot_tokens(&out))
+}
+
+/// From the first line of a private key to its last one, or to the end.
+fn mask_private_keys(text: &str) -> String {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "PRIVATE KEY-----";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(BEGIN) {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        // "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY" and so on.
+        let line = tail.lines().next().unwrap_or_default();
+        let Some(head) = line.find(END).map(|found| found + END.len()) else {
+            out.push_str(BEGIN);
+            rest = &tail[BEGIN.len()..];
+            continue;
+        };
+        out.push_str("[redacted]");
+        rest = tail[head..].find(END).map_or("", |end| &tail[head + end + END.len()..]);
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Telegram bot tokens, also those of bots we do not know: the number of the
@@ -95,10 +133,21 @@ mod tests {
         }
 
         #[test]
-        fn any_text_can_be_checked(text in "((sk-|ghp_|Bearer |AKIA|[0-9]{8}:[a-z]{28,36})?\\PC{0,20}){0,6}") {
+        fn any_text_can_be_checked(text in "((sk-|ghp_|Bearer |AKIA|-----BEGIN |PRIVATE KEY-----|[0-9]{8}:[a-z]{28,36})?\\PC{0,20}){0,6}") {
             let once = redact(&text);
             proptest::prop_assert_eq!(redact(&once), once);
         }
+    }
+
+    #[test]
+    fn hides_private_keys() {
+        // In pieces, so that nobody takes this file for a leak.
+        let mark = |word: &str| format!("-----{word} OPENSSH PRIVATE {}-----", "KEY");
+        let key = format!("a\n{}\nAAAA\nBBBB\n{}\nb", mark("BEGIN"), mark("END"));
+        assert_eq!(redact(&key), "a\n[redacted]\nb");
+        assert_eq!(redact(&format!("+{}\nAAAA", mark("BEGIN"))), "+[redacted]");
+        let public = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        assert_eq!(redact(public), public);
     }
 
     #[test]
