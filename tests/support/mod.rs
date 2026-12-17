@@ -164,8 +164,10 @@ impl Telegram {
             "getupdates" => {
                 let offset = body["offset"].as_u64().unwrap_or(0);
                 let end = Instant::now() + Duration::from_secs(body["timeout"].as_u64().unwrap_or(0));
+                // Once for each request. One of a service that was stopped
+                // still waits here, and must not take what comes after it.
+                state.updates.retain(|(id, _)| *id >= offset);
                 loop {
-                    state.updates.retain(|(id, _)| *id >= offset);
                     if !state.updates.is_empty() || Instant::now() >= end {
                         let found: Vec<&Value> = state.updates.iter().map(|(_, u)| u).collect();
                         return ok(json!(found));
@@ -228,6 +230,7 @@ impl Telegram {
     /// Deliver an update a second time.
     pub fn repeat(&self, id: u64, kind: &str, content: Value) {
         self.lock().updates.insert(0, (id, json!({ "update_id": id, kind: content })));
+        self.state.1.notify_all();
     }
 
     pub fn next_id(&self) -> i64 {
@@ -448,10 +451,11 @@ impl Mesh {
 
     /// SIGTERM, and wait for a clean exit.
     pub fn stop(&mut self) -> Duration {
-        let mut process = self.process.take().unwrap();
+        let process = self.process.as_mut().unwrap();
         let started = Instant::now();
         Command::new("kill").arg(process.id().to_string()).status().unwrap();
         let status = wait("the service to stop", || process.try_wait().unwrap());
+        self.process = None;
         assert!(status.success(), "{status}\n{}", self.log());
         started.elapsed()
     }
@@ -604,6 +608,12 @@ impl Drop for Mesh {
     fn drop(&mut self) {
         if let Some(mut process) = self.process.take() {
             let _ = Command::new("kill").arg(process.id().to_string()).status();
+            // One that does not stop fails its test, and must not outlive it.
+            let end = Instant::now() + Duration::from_secs(5);
+            while matches!(process.try_wait(), Ok(None)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = process.kill();
             let _ = process.wait();
         }
     }
