@@ -100,8 +100,19 @@ impl Call {
         if text.len() > MAX_SIZE {
             return Err(format!("the arguments are larger than {} KB", MAX_SIZE / 1024));
         }
-        let arguments: Value = serde_json::from_str(&redact(&text)).unwrap_or(arguments);
+        let arguments = masked(arguments);
         serde_json::from_value(json!({ "tool": tool, "arguments": arguments })).map_err(|e| format!("{tool}: {e}"))
+    }
+}
+
+/// Each text for itself: what looks like the beginning of a key in one of them
+/// must not swallow the next.
+fn masked(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact(&text)),
+        Value::Array(list) => list.into_iter().map(masked).collect(),
+        Value::Object(fields) => fields.into_iter().map(|(name, value)| (name, masked(value))).collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => value,
     }
 }
 
@@ -113,10 +124,10 @@ pub struct Reply {
 }
 
 /// Only a block at the very end counts. One in the middle is something the
-/// agent quotes or explains.
+/// agent quotes or explains. Credentials are taken out of the text as well.
 pub fn read_reply(reply: &str) -> Reply {
     let whole = reply.trim_end();
-    let plain = || Reply { text: whole.trim().to_owned(), calls: vec![] };
+    let plain = || Reply { text: redact(whole.trim()), calls: vec![] };
     let Some(inner) = whole.strip_suffix("```") else { return plain() };
     let Some(at) = inner.rfind(FENCE) else { return plain() };
     let body = &inner[at + FENCE.len()..];
@@ -124,7 +135,7 @@ pub fn read_reply(reply: &str) -> Reply {
     if !starts_line || !body.starts_with(['\n', '\r']) || body.contains("\n```") {
         return plain();
     }
-    let text = inner[..at].trim().to_owned();
+    let text = redact(inner[..at].trim());
     if body.len() > MAX_SIZE {
         return Reply { text, calls: vec![Err("the block is too large".into())] };
     }
@@ -317,6 +328,19 @@ mod tests {
         let key = format!("{}{}", "ghp_", "a1b2".repeat(9));
         let call = Call::parse("send_message", json!({ "to": "lead", "text": format!("use {key} now") })).unwrap();
         assert!(matches!(call, Call::SendMessage(n) if n.text == "use [redacted] now"));
+
+        // The beginning of a private key neither hides what follows nor keeps
+        // the rest from being looked at.
+        let begin = format!("-----BEGIN RSA PRIVATE {}-----", "KEY");
+        let text = format!("It has `{begin}` and {key} too.");
+        let call = Call::parse("send_message", json!({ "to": "lead", "text": text })).unwrap();
+        assert!(matches!(call, Call::SendMessage(n) if n.text == "It has `[redacted]` and [redacted] too."));
+        let reply = read_reply(&format!(
+            "The file contains {begin}, as it should.\n{}",
+            block(r#"{"tool":"report_result","arguments":{"kind":"work","summary":"x"}}"#)
+        ));
+        assert!(reply.text.starts_with("The file contains [redacted], as it should."), "{}", reply.text);
+        assert!(matches!(&reply.calls[..], [Ok(Call::ReportResult(_))]));
     }
 
     proptest::proptest! {

@@ -213,7 +213,10 @@ impl Engine<'_> {
         {
             return Ok((ci.body.clone(), crate::domain::hash(ci.body.lines().next().unwrap_or_default())));
         }
-        let reviews = records::artifacts(self.c, job.id, records::CODE_REVIEW)?;
+        let mut reviews = records::artifacts(self.c, job.id, records::CODE_REVIEW)?;
+        if self.reviewed(job, records::CODE_REVIEW, sha)? != Reviewed::Blocking {
+            reviews.clear(); // the owner has accepted what they found
+        }
         let blocking = |a: &&Artifact| a.subject == sha && a.parse::<Review>().is_ok_and(|r| !r.passes());
         if let Some(review) = reviews.iter().rev().find(blocking) {
             let parsed: Review = review.parse()?;

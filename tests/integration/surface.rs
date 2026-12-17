@@ -1,6 +1,6 @@
 //! Telegram commands, the command line and the limits of the service.
 
-use crate::support::{Mesh, Setup, now_ms, wait};
+use crate::support::{Mesh, Setup, now_ms, script, wait};
 use serde_json::json;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -50,12 +50,13 @@ fn doctor_and_backup_work_next_to_a_running_service() {
         "ACP v1, session continuity: resume",
         "ChatGPT sign-in, plan plus",
         "signed in as mesh_bot",
-        "example/demo, you may WRITE",
+        "example/demo, you may WRITE and push",
     ] {
         assert!(text.contains(part), "{part} is missing in\n{text}");
     }
     assert!(!text.contains("bot-secret"));
     assert_eq!(mesh.prompts("codex").len(), before, "doctor sent a prompt");
+    assert_eq!(mesh.git("github/demo.git", &["branch", "--list"]), "* main", "doctor pushed something");
 
     let target = mesh.path("copy.db");
     let target = target.to_str().unwrap();
@@ -83,6 +84,36 @@ fn doctor_finds_what_is_missing() {
 }
 
 #[test]
+fn a_check_may_be_a_script_of_the_repository() {
+    let mesh = Mesh::with(Setup { completion: "local_only", ..Setup::default() }, |mesh| {
+        script(&mesh.path("demo/check.sh"), "grep -q fixed fix.txt");
+        for args in [&["add", "."][..], &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]]
+        {
+            mesh.git("demo", args);
+        }
+        let path = mesh.path("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let argv = "argv = [\"grep\", \"-q\", \"fixed\", \"fix.txt\"]";
+        assert!(text.contains(argv));
+        std::fs::write(&path, text.replace(argv, "argv = [\"./check.sh\"]")).unwrap();
+    });
+    let job = mesh.job("Write fix.txt");
+    mesh.answer(job, "Approve plan:v1?", "Approve");
+    mesh.post_in(Some(job.thread), "job/J-00001");
+    wait("the job to end", || (mesh.run(&["status", "J-1"]).1.contains("local complete")).then_some(()));
+}
+
+#[test]
+fn the_example_needs_no_configuration() {
+    let program = std::process::Command::new(env!("CARGO_BIN_EXE_clawmesh"))
+        .args(["--config", "/nowhere", "config", "example"])
+        .output()
+        .unwrap();
+    assert!(program.status.success());
+    assert_eq!(String::from_utf8(program.stdout).unwrap(), include_str!("../../config.example.toml"));
+}
+
+#[test]
 fn a_second_instance_is_refused() {
     let mesh = Mesh::start();
     let (good, text) = mesh.run(&["run"]);
@@ -101,6 +132,18 @@ fn files_of_the_service_are_private() {
         let mode = std::fs::metadata(mesh.path(name)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{name}");
     }
+}
+
+#[test]
+fn a_folder_that_others_may_open_is_refused_and_left_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut mesh = Mesh::start();
+    mesh.stop();
+    let shared = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(mesh.path("data"), shared).unwrap();
+    let (good, text) = mesh.run(&["run"]);
+    assert!(!good && text.contains("other users can open it (755)"), "{text}");
+    assert_eq!(std::fs::metadata(mesh.path("data")).unwrap().permissions().mode() & 0o777, 0o755);
 }
 
 #[test]

@@ -63,8 +63,11 @@ async fn one(project: &Project, name: &str, folder: &Path, sha: &str, out: &Path
         started_ms,
         ended_ms: now_ms(),
     };
-    let Some(program) = argv.first().and_then(|p| config::resolve_command(p)) else {
-        return Ok(run("error", None, None, format!("{} was not found", argv.first().map_or("", String::as_str))));
+    let name_of = argv.first().map_or("", String::as_str);
+    let program =
+        if config::is_of_repository(name_of) { Some(folder.join(name_of)) } else { config::resolve_command(name_of) };
+    let Some(program) = program.filter(|p| config::is_runnable(p)) else {
+        return Ok(run("error", None, None, format!("{name_of} was not found, or is not executable")));
     };
     let limit = Duration::from_secs(check.timeout_seconds);
     let spec = Spec {

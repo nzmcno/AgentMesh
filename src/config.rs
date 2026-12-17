@@ -537,6 +537,10 @@ impl Config {
             );
         }
         ensure!(
+            !p.check_sandbox.first().is_some_and(|program| is_of_repository(program)),
+            "check_sandbox must not be a file of the repository, because agents can change it"
+        );
+        ensure!(
             p.required_checks.is_empty() || !p.check_sandbox.is_empty() || p.allow_unsandboxed_checks,
             "checks run code that agents wrote; give a check_sandbox, or set allow_unsandboxed_checks = true"
         );
@@ -593,18 +597,27 @@ fn opencode_is_limited(env: &BTreeMap<String, String>) -> bool {
     is_limited && env.get("OPENCODE_DISABLE_PROJECT_CONFIG").is_some_and(|v| v == "1" || v == "true")
 }
 
+/// Whether a program is named by its place in the folder of a project, such as
+/// `./scripts/test.sh`.
+pub fn is_of_repository(command: &str) -> bool {
+    command.contains('/') && !command.starts_with('/')
+}
+
 /// Find an executable the way a shell would. Returns None if it is missing.
 pub fn resolve_command(command: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let runnable = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     if command.contains('/') {
         let path = PathBuf::from(command);
-        return (path.is_absolute() && runnable(&path)).then_some(path);
+        return (path.is_absolute() && is_runnable(&path)).then_some(path);
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(command))
-        .find(|p| runnable(p))
+        .find(|p| is_runnable(p))
+}
+
+pub fn is_runnable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// A small valid configuration with one project in `dir`.
@@ -706,6 +719,7 @@ mod tests {
         let check = "required_checks = [\"test\"]\ncommands.test.argv = [\"true\"]";
         refuses(&project(check), "check_sandbox");
         assert!(parse(&project(&format!("{check}\nallow_unsandboxed_checks = true"))).is_ok());
+        refuses(&project("check_sandbox = [\"./box.sh\"]"), "agents can change it");
         refuses(&project("allowed_agents = [\"agy\"]"), "allowed_agents");
         for branch in ["-f", "a..b", "", "main lane", "refs/heads/../x"] {
             refuses(&project(&format!("base_branch = \"{branch}\"")), "branch name");

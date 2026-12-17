@@ -14,12 +14,12 @@ use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::agents::process::clean_env;
-use crate::domain::clip;
+use crate::domain::{JobId, clip};
 use crate::redact::redact;
 
 const GIT_LIMIT: Duration = Duration::from_secs(60);
@@ -67,15 +67,29 @@ pub struct Remains {
     pub files: Vec<String>,
 }
 
-/// The current commit of the branch new jobs start from.
+/// The commit of the owner's own branch. Jobs of a project without a server
+/// start from it.
 pub async fn base_commit(project: &Path, base_branch: &str) -> Result<String> {
+    check_top(project).await?;
+    let name = format!("refs/heads/{base_branch}^{{commit}}");
+    git(project, ["rev-parse", "--verify", &name]).await.with_context(|| format!("there is no branch {base_branch}"))
+}
+
+async fn check_top(project: &Path) -> Result<()> {
     let top = git(project, ["rev-parse", "--show-toplevel"]).await.context("not a Git repository")?;
     ensure!(
         Path::new(&top).canonicalize()? == project.canonicalize()?,
         "the project path must be the top folder of its Git repository"
     );
-    let name = format!("refs/heads/{base_branch}^{{commit}}");
-    git(project, ["rev-parse", "--verify", &name]).await.with_context(|| format!("there is no branch {base_branch}"))
+    Ok(())
+}
+
+/// The last job that left a branch in this repository, also one that was pushed
+/// from another computer.
+pub async fn last_job(project: &Path) -> Result<Option<JobId>> {
+    let names = git(project, ["for-each-ref", "--format=%(refname)", "refs/heads/job", "refs/remotes"]).await?;
+    let id = |name: &str| name.rsplit_once("/job/")?.1.parse::<JobId>().ok();
+    Ok(names.lines().filter_map(id).max_by_key(|id| id.0))
 }
 
 /// Make the branch and the folder a job writes in. Can be repeated after a
@@ -119,6 +133,7 @@ pub async fn forget(project: &Path, path: &Path) -> Result<()> {
         match tokio::fs::remove_dir_all(path).await {
             Err(e) if e.kind() == ErrorKind::NotFound => break,
             Err(e) if attempt == 20 => return Err(e).with_context(|| format!("cannot remove {}", path.display())),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt == 1 => unlock(path).await?,
             Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
             Ok(()) => {}
         }
@@ -140,8 +155,11 @@ pub async fn is_ours(project: &Path, dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(common) = git(project, ["rev-parse", "--git-common-dir"]).await else { return false };
     let Some(target) = text.strip_prefix("gitdir: ").map(|path| dir.join(path.trim_end())) else { return false };
-    let (target, common) = (target.canonicalize(), project.join(common).canonicalize());
-    target.is_ok_and(|target| common.is_ok_and(|common| target.parent() == Some(&common.join("worktrees"))))
+    let (Ok(target), Ok(common)) = (target.canonicalize(), project.join(common).canonicalize()) else { return false };
+    // What Git noted there leads back to this folder, or it belongs to another job.
+    let back = std::fs::read_to_string(target.join("gitdir")).map(|path| target.join(path.trim_end()).canonicalize());
+    let is_for_us = matches!((back, file.canonicalize()), (Ok(Ok(back)), Ok(file)) if back == file);
+    target.parent() == Some(&common.join("worktrees")) && is_for_us
 }
 
 async fn ensure_ours(project: &Path, dir: &Path) -> Result<()> {
@@ -174,7 +192,36 @@ async fn restore(project: &Path, dir: &Path, sha: &str) -> Result<()> {
 /// Remove everything that is not in Git: also what it ignores, which can change
 /// how the files are built, and whole repositories.
 async fn clean(dir: &Path) -> Result<()> {
-    git(dir, ["clean", "-d", "-x", "--force", "--force", "--quiet"]).await.map(|_| ())
+    let args = ["clean", "-d", "-x", "--force", "--force", "--quiet"];
+    if git(dir, args).await.is_err() {
+        unlock(dir).await?;
+        git(dir, args).await?;
+    }
+    Ok(())
+}
+
+/// Some tools make folders that nobody may write to, such as the module cache
+/// of Go. What is in them could not be deleted.
+async fn unlock(dir: &Path) -> Result<()> {
+    fn open(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut rights = dir.symlink_metadata()?.permissions();
+        if rights.mode() & 0o700 != 0o700 {
+            rights.set_mode(rights.mode() | 0o700);
+            std::fs::set_permissions(dir, rights)?;
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            // Not through links: they can lead to the files of the owner.
+            if entry.file_type()?.is_dir() {
+                open(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    let folder = dir.to_owned();
+    let opened = tokio::task::spawn_blocking(move || open(&folder)).await?;
+    opened.with_context(|| format!("cannot get access to all of {}", dir.display()))
 }
 
 /// What differs from `sha` in a worktree: files, and the commit itself if it is
@@ -254,9 +301,11 @@ pub async fn agent_files(project: &Path, work: &Path, base: &str) -> Result<Vec<
 /// folder. Our own commands never hold it for longer than [`GIT_LIMIT`].
 async fn release_lock(dir: &Path) -> Result<()> {
     let lock = dir.join(git(dir, ["rev-parse", "--git-path", "index.lock"]).await?);
+    let since = Instant::now();
     loop {
         let Ok(found) = tokio::fs::metadata(&lock).await else { return Ok(()) };
-        if found.modified()?.elapsed().is_ok_and(|age| age > GIT_LIMIT) {
+        // Its time can lie in the future, if the clock was wrong.
+        if found.modified()?.elapsed().is_ok_and(|age| age > GIT_LIMIT) || since.elapsed() > GIT_LIMIT {
             tracing::warn!(lock = %lock.display(), "removing the lock of a Git command that was killed");
             tokio::fs::remove_file(&lock).await?;
             return Ok(());
@@ -301,38 +350,98 @@ pub async fn commit(
     Ok(Commit { head, stat: clip(&stat, 1_500), files: files.lines().map(str::to_owned).collect() })
 }
 
-/// Files in which the job added something that looks like a credential. What
-/// cannot be checked is named as well.
+/// Files in which the job added something that looks like a credential, also if
+/// a later commit took it out again: all of them are pushed. What cannot be
+/// checked is named as well.
 pub async fn credentials(project: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    let range = format!("{base}..{head}");
     // `--text` also for files that the change itself declares to be binary.
-    let args = ["diff", "--text", "--no-textconv", "--no-ext-diff", "--no-color", "--unified=0", base, head];
+    let diff = ["--patch", "--text", "--no-textconv", "--no-ext-diff", "--no-color", "--unified=0"];
+    let args = [&["log", "--format=%B", "--diff-merges=first-parent"][..], &diff, &[&range]].concat();
     let diff = match git_bytes(project, args, &[], GIT_LIMIT).await {
         Ok(diff) => diff,
         Err(e) if e.is::<TooMuch>() => return Ok(vec!["(the change is too large to look through)".into()]),
         Err(e) => return Err(e),
     };
     let diff = String::from_utf8_lossy(&diff);
-    let (mut file, mut found) = (String::new(), vec![]);
+    let message = || "(a commit message)".to_owned();
+    let (mut file, mut is_content, mut found) = (message(), false, vec![]);
     for line in diff.lines() {
-        if let Some(name) = line.strip_prefix("+++ ") {
+        // Every line of the content begins with a sign, so it cannot look like
+        // one of these.
+        if line.starts_with("diff --git ") {
+            is_content = false;
+        } else if line.starts_with("@@ ") {
+            is_content = true;
+        } else if !line.starts_with(['+', '-', '\\']) {
+            (file, is_content) = (message(), false);
+        }
+        if let Some(name) = line.strip_prefix("+++ ").filter(|_| !is_content) {
             file = name.strip_prefix("b/").unwrap_or(name).to_owned();
-        } else if line.starts_with('+') && redact(line) != line && !found.contains(&file) {
+        } else if (line.starts_with('+') || !is_content) && redact(line) != line && !found.contains(&file) {
             found.push(file.clone());
         }
     }
     Ok(found)
 }
 
-/// Put one commit on the branch of the job on the server. Never forces, and
-/// does nothing if it is there already.
-pub async fn push(project: &Path, remote: &str, branch: &str, sha: &str) -> Result<()> {
-    let target = format!("refs/heads/{branch}");
-    let there = git_remote(project, &["ls-remote", remote, &target]).await?;
-    if there.split_whitespace().next() == Some(sha) {
-        return Ok(());
+/// The server a project is on.
+#[derive(Debug, Clone)]
+pub struct Server {
+    /// The owner's checkout. The folders of jobs are written by agents.
+    pub project: PathBuf,
+    pub remote: String,
+    pub host: String,
+    /// The program `gh`, which can sign Git in as well.
+    pub gh: PathBuf,
+}
+
+impl Server {
+    /// Put one commit on the branch of the job. Never forces, and does nothing
+    /// if it is there already.
+    pub async fn push(&self, branch: &str, sha: &str) -> Result<()> {
+        let target = format!("refs/heads/{branch}");
+        let there = self.git(&["ls-remote", &self.remote, &target]).await?;
+        if there.split_whitespace().next() == Some(sha) {
+            return Ok(());
+        }
+        self.git(&["push", "--quiet", "--no-verify", &self.remote, &format!("{sha}:{target}")]).await?;
+        Ok(())
     }
-    git_remote(project, &["push", "--quiet", "--no-verify", remote, &format!("{sha}:{target}")]).await?;
-    Ok(())
+
+    /// Ask whether a push would be accepted, without one.
+    pub async fn try_push(&self, sha: &str) -> Result<()> {
+        let target = format!("{sha}:refs/heads/job/clawmesh-doctor");
+        self.git(&["push", "--quiet", "--dry-run", "--no-verify", &self.remote, &target]).await?;
+        Ok(())
+    }
+
+    /// The commit the branch has there now. It is noted under a name of ours:
+    /// no branch of the owner moves, and neither does what Git remembers of the
+    /// server.
+    pub async fn newest(&self, branch: &str) -> Result<String> {
+        check_top(&self.project).await?;
+        let ours = format!("refs/clawmesh/{branch}");
+        let spec = format!("+refs/heads/{branch}:{ours}");
+        let quiet = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"];
+        let args = [&quiet[..], &["--no-auto-maintenance", "--refmap=", &self.remote, &spec]].concat();
+        self.git(&args).await.with_context(|| format!("cannot get {branch} from {}", self.remote))?;
+        git(&self.project, ["rev-parse", "--verify", &format!("{ours}^{{commit}}")]).await
+    }
+
+    async fn git(&self, args: &[&str]) -> Result<String> {
+        let sign_in = self.sign_in();
+        let args = [&["-c", &sign_in], args].concat();
+        let out = git_bytes(&self.project, args, &REMOTE_ENV, REMOTE_LIMIT).await?;
+        Ok(String::from_utf8_lossy(&out).trim_end().to_owned())
+    }
+
+    /// Lets Git ask `gh` if nothing else on this computer signs it in. A service
+    /// has often nothing but the token that `gh` reads.
+    fn sign_in(&self) -> String {
+        let gh = self.gh.to_string_lossy().replace('\'', "'\\''");
+        format!("credential.https://{}.helper=!'{gh}' auth git-credential", self.host)
+    }
 }
 
 /// Where a remote is read from and pushed to. These can be different places.
@@ -347,11 +456,6 @@ pub async fn remote_urls(project: &Path, remote: &str) -> Result<Vec<String>> {
 /// What Git and `gh` need to sign in to a server. Agents never get these.
 pub const REMOTE_ENV: [&str; 6] =
     ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND"];
-
-async fn git_remote(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = git_bytes(dir, args, &REMOTE_ENV, REMOTE_LIMIT).await?;
-    Ok(String::from_utf8_lossy(&out).trim_end().to_owned())
-}
 
 async fn git<A: AsRef<OsStr>>(dir: &Path, args: impl IntoIterator<Item = A>) -> Result<String> {
     Ok(String::from_utf8_lossy(&git_bytes(dir, args, &[], GIT_LIMIT).await?).trim_end().to_owned())
@@ -414,9 +518,12 @@ async fn git_bytes<A: AsRef<OsStr>>(
 
 /// Git's own files, and those of agent programs.
 fn is_special(path: &Path) -> bool {
-    // Many disks ignore case.
-    let is_named = |part: &OsStr| AGENT_FILES.iter().chain(&[".git"]).any(|name| part.eq_ignore_ascii_case(name));
-    path.components().any(|part| is_named(part.as_os_str()))
+    // Many disks ignore case, and some know more forms of a letter than two.
+    let folded = |name: &str| name.to_uppercase().to_lowercase();
+    path.components().any(|part| {
+        let part = folded(&part.as_os_str().to_string_lossy());
+        AGENT_FILES.iter().chain(&[".git"]).any(|name| *name == part)
+    })
 }
 
 /// Whether `path` stays inside `root`, following symlinks.
@@ -445,6 +552,12 @@ fn place_in(root: &Path, path: &Path) -> Option<[PathBuf; 2]> {
     let real = there.canonicalize().ok()?.join(path.strip_prefix(there).ok()?);
     let real = real.strip_prefix(&real_root).ok()?.to_owned();
     let written = path.strip_prefix(root).unwrap_or(&path).to_owned();
+    // `~/x`, `$HOME/x` and `file:///x` are ordinary names for us, but the
+    // program that asks may open another place.
+    let first = written.components().next().map(|part| part.as_os_str().to_string_lossy().into_owned());
+    if first.is_some_and(|name| name.starts_with(['~', '$']) || name.contains(':')) {
+        return None;
+    }
     Some([written, real])
 }
 
@@ -479,6 +592,9 @@ mod tests {
             "notes/settings.json",
             "deep/.mcp.json",
             "opencode.json",
+            // The same names for a disk of macOS: the letter is an old form of s.
+            "opencode.j\u{17f}on",
+            ".agent\u{17f}/skills/x",
         ] {
             assert!(contains(&root, Path::new(special)), "{special} can be read");
             assert!(!may_change(&root, Path::new(special)), "{special}");
@@ -490,6 +606,12 @@ mod tests {
         for bad in ["../secret", "up/secret", "up/new", "dangling", "dangling/.", "/etc/passwd", "src/../../x"] {
             assert!(!contains(&root, Path::new(bad)), "{bad}");
         }
+        // Programs take these for another place, so they are no names in here.
+        for place in ["~", "~/.ssh/id_rsa", "~root/x", "$HOME/.zshrc", "file:///etc/passwd", "local:/etc/passwd"] {
+            assert!(!contains(&root, Path::new(place)), "{place}");
+            assert!(!contains(&root, &root.join(place)), "{place}");
+        }
+        assert!(contains(&root, Path::new("src/notes~")) && contains(&root, Path::new("src/~x")));
     }
 
     proptest::proptest! {
@@ -565,6 +687,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn git_signs_in_through_gh_if_it_has_nothing_else() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("the owner's gh");
+        std::fs::write(&gh, "#!/bin/sh\ncat >&2\necho username=x\necho \"password=$1 $2 $3\"\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let server = Server { project: dir.path().into(), remote: "origin".into(), host: "github.com".into(), gh };
+        let ask = |host: &str| {
+            let mut command = std::process::Command::new("git");
+            command.args(["-c", &server.sign_in(), "credential", "fill"]).current_dir(dir.path());
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            command.env("GIT_TERMINAL_PROMPT", "0").env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS");
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = command.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(format!("protocol=https\nhost={host}\n\n").as_bytes()).unwrap();
+            String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+        };
+        assert!(ask("github.com").contains("password=auth git-credential get"));
+        assert_eq!(ask("evil.example"), "", "only for its own server");
+    }
+
     #[tokio::test]
     async fn readers_see_one_commit_and_traces_are_noticed() {
         let r = job().await;
@@ -632,6 +777,28 @@ mod tests {
         std::fs::write(r.folders.work.join(".gitattributes"), "* -diff\n").unwrap();
         let head = commit(&r.project, &r.folders.work, "job/J-1", &r.base, "Codex", "Add").await.unwrap().head;
         assert_eq!(credentials(&r.project, &r.base, &head).await.unwrap(), ["conf.ini"]);
+
+        // Taken out again it still is in the history that is pushed.
+        std::fs::write(r.folders.work.join("conf.ini"), "key =\n").unwrap();
+        let second = commit(&r.project, &r.folders.work, "job/J-1", &r.base, "Codex", "Remove").await.unwrap().head;
+        assert_eq!(credentials(&r.project, &r.base, &second).await.unwrap(), ["conf.ini"]);
+        assert!(credentials(&r.project, &head, &second).await.unwrap().is_empty(), "only removed there");
+    }
+
+    #[tokio::test]
+    async fn credentials_cannot_look_like_something_else() {
+        let r = job().await;
+        let key = format!("{}{}", "ghp_", "a1b2".repeat(9));
+        // In a diff this line begins like the name of a file.
+        std::fs::write(r.folders.work.join("a.txt"), format!("++ {key}\n")).unwrap();
+        let first = commit(&r.project, &r.folders.work, "job/J-1", &r.base, "Codex", "x").await.unwrap().head;
+        assert_eq!(credentials(&r.project, &r.base, &first).await.unwrap(), ["a.txt"]);
+        let said = commit(&r.project, &r.folders.work, "job/J-1", &r.base, "Codex", "x").await.unwrap().head;
+        assert_eq!(said, first);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", &key];
+        git(&r.folders.work, who).await.unwrap();
+        let second = git(&r.folders.work, ["rev-parse", "HEAD"]).await.unwrap();
+        assert_eq!(credentials(&r.project, &first, &second).await.unwrap(), ["(a commit message)"]);
     }
 
     #[tokio::test]
@@ -643,11 +810,15 @@ mod tests {
         let on_server = async || git(&server, ["rev-parse", "refs/heads/job/J-1"]).await.unwrap();
         std::fs::write(r.folders.work.join("a.txt"), "two\n").unwrap();
         let head = commit(&r.project, &r.folders.work, "job/J-1", &r.base, "Codex", "Two").await.unwrap().head;
+        let (project, gh) = (r.project.clone(), "/bin/false".into());
+        let origin = Server { project, remote: "origin".into(), host: "github.com".into(), gh };
+        origin.try_push(&head).await.unwrap();
+        assert!(git(&server, ["rev-parse", "--verify", "refs/heads/job/J-1"]).await.is_err(), "only a question");
         for _ in 0..2 {
-            push(&r.project, "origin", "job/J-1", &head).await.unwrap();
+            origin.push("job/J-1", &head).await.unwrap();
         }
         assert_eq!(on_server().await, head);
-        assert!(push(&r.project, "origin", "job/J-1", &r.base).await.is_err(), "going back needs force");
+        assert!(origin.push("job/J-1", &r.base).await.is_err(), "going back needs force");
         assert_eq!(on_server().await, head);
     }
 
@@ -735,6 +906,50 @@ mod tests {
         assert_eq!(found().await, [".mcp.json", ".claude/"]);
         commit(&r.project, work, "job/J-1", &r.base, "Codex", "x").await.unwrap();
         assert_eq!(found().await, [".mcp.json", ".claude/"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_nobody_may_write_to_does_not_stop_the_next_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = job().await;
+        std::fs::write(r.folders.work.join(".gitignore"), "cache\n").unwrap();
+        let head = commit(&r.project, &r.folders.work, "job/J-1", &r.base, "Codex", "x").await.unwrap().head;
+        // As the module cache of Go does it.
+        let lock = |folder: &Path| {
+            let cache = folder.join("cache/deep");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("f"), "x").unwrap();
+            for dir in [&cache, &folder.join("cache")] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        };
+        let check = &r.folders.check;
+        show(&r.project, check, &head).await.unwrap();
+        lock(check);
+        show(&r.project, check, &head).await.unwrap();
+        assert!(!check.join("cache").exists());
+        lock(check);
+        forget(&r.project, check).await.unwrap();
+        assert!(!check.exists());
+        lock(&r.folders.work);
+        discard(&r.project, &r.folders.work, "job/J-1", &head).await.unwrap();
+        assert!(!r.folders.work.join("cache").exists());
+    }
+
+    #[tokio::test]
+    async fn the_folder_of_another_job_is_not_ours() {
+        let r = job().await;
+        let (work, check) = (&r.folders.work, &r.folders.check);
+        show(&r.project, check, &r.base).await.unwrap();
+        assert!(is_ours(&r.project, work).await && is_ours(&r.project, check).await);
+        std::fs::copy(work.join(".git"), check.join(".git")).unwrap();
+        assert!(!is_ours(&r.project, check).await);
+        show(&r.project, check, &r.base).await.unwrap();
+        assert_eq!(
+            git(work, ["symbolic-ref", "--short", "HEAD"]).await.unwrap(),
+            "job/J-1",
+            "it was taken off its branch"
+        );
     }
 
     #[tokio::test]

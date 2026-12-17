@@ -1,0 +1,34 @@
+# Known vulnerabilities in dependencies: when they change, and once a week,
+# because new ones are found in old versions.
+name: audit
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, .github/workflows/audit.yml]
+  pull_request:
+    paths: [Cargo.lock, .github/workflows/audit.yml]
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo audit
+        env:
+          VERSION: 0.23.0
+          SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-gnu-v$VERSION"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  $name.tgz" | sha256sum --check
+          tar -xzf "$name.tgz"
+          "$name/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock"

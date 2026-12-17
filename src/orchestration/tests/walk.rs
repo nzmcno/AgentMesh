@@ -212,11 +212,16 @@ impl World {
 
     /// Write in the topic, or in General if there is none.
     fn write_to(&mut self, id: JobId, words: &str) {
-        match self.load(id).thread_id {
+        let effects = match self.load(id).thread_id {
             Some(thread) => self.write(Some(thread), words),
             None if words.starts_with('/') => self.write(None, &format!("{words} {id}")),
             None => return,
         };
+        for effect in effects {
+            if let Effect::StopTurn(task) = effect {
+                self.finish(task, Err(TurnError::new(ErrorKind::Cancelled, "").sent()));
+            }
+        }
     }
 
     /// Somebody has to have the next move.

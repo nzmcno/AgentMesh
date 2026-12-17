@@ -26,7 +26,8 @@ use crate::storage::outbox::{self, Kind, Post};
 
 /// Telegram's limit, in UTF-16 code units.
 const MAX_MESSAGE: usize = 4096;
-const MAX_PARTS: usize = 5;
+/// Enough for `policy::MAX_SHOWN`, also if every part is only half full.
+const MAX_PARTS: usize = 7;
 /// Attempts after answers that got lost.
 const MAX_ATTEMPTS: i64 = 4;
 
@@ -70,7 +71,7 @@ pub async fn send_outbox(
             }
             continue;
         };
-        let outcome = controller.send(&post).await;
+        let outcome = controller.send(&post, &shutdown).await;
         let pause = match &outcome {
             Outcome::Later(pause) => *pause,
             _ => Duration::ZERO,
@@ -107,7 +108,7 @@ fn record(c: &rusqlite::Connection, engine: &mut Engine<'_>, post: &Post, outcom
         (Outcome::Later(pause), _) => outbox::later(c, post.id, now_ms() + millis(pause), "not now"),
         (Outcome::NoTopic(why), Some(job)) if !is_topic => {
             tracing::warn!(%job, why, "a topic is gone");
-            engine.topic_lost(job, post.id, &why)
+            engine.no_topic(job, post, &why)
         }
         (Outcome::Unclear(why), Some(job)) if is_topic => {
             tracing::warn!(%job, why, "a topic may or may not exist");
@@ -146,11 +147,11 @@ fn outcome_of(e: &RequestError) -> Outcome {
 }
 
 impl Controller {
-    async fn send(&self, post: &Post) -> Outcome {
+    async fn send(&self, post: &Post, shutdown: &CancellationToken) -> Outcome {
         let chat = ChatId(post.chat_id);
         let topic = post.thread_id.map(|id| ThreadId(MessageId(id)));
         let result = match (post.kind, topic) {
-            (Kind::Message, _) => return self.send_message(post, chat, topic).await,
+            (Kind::Message, _) => return self.send_message(post, chat, topic, shutdown).await,
             (Kind::CreateTopic, _) => {
                 self.bot.create_forum_topic(chat, redact(&post.body)).await.map(|t| Some(t.thread_id.0.0))
             }
@@ -161,7 +162,13 @@ impl Controller {
         result.map_or_else(|e| outcome_of(&e), Outcome::Sent)
     }
 
-    async fn send_message(&self, post: &Post, chat: ChatId, topic: Option<ThreadId>) -> Outcome {
+    async fn send_message(
+        &self,
+        post: &Post,
+        chat: ChatId,
+        topic: Option<ThreadId>,
+        shutdown: &CancellationToken,
+    ) -> Outcome {
         let parts = split(&redact(&post.body));
         let mut last = None;
         for (i, part) in parts.iter().enumerate() {
@@ -181,8 +188,12 @@ impl Controller {
                         last = Some(message.id.0);
                         break;
                     }
-                    // Keep the parts of one message together.
-                    Err(Outcome::Later(pause)) if i > 0 => sleep(pause).await,
+                    // Keep the parts of one message together. After a stop it
+                    // is sent again from its beginning.
+                    Err(Outcome::Later(pause)) if i > 0 => tokio::select! {
+                        () = shutdown.cancelled() => return Outcome::Later(Duration::ZERO),
+                        () = sleep(pause) => {}
+                    },
                     Err(outcome) => return outcome,
                 }
             }
@@ -195,6 +206,18 @@ impl Controller {
 fn label(text: &str) -> &str {
     let line = text.lines().next().unwrap_or_default();
     if line.len() <= 80 && line.starts_with('[') && line.ends_with(']') { line } else { "" }
+}
+
+/// Where the first `units` of a text end.
+fn end_of(text: &str, mut units: usize) -> usize {
+    let too_much = |(_, c): &(usize, char)| match units.checked_sub(c.len_utf16()) {
+        Some(left) => {
+            units = left;
+            false
+        }
+        None => true,
+    };
+    text.char_indices().find(too_much).map_or(text.len(), |(at, _)| at)
 }
 
 /// Cut into messages Telegram accepts, preferably between lines or words. Every
@@ -215,18 +238,12 @@ fn split(text: &str) -> Vec<String> {
             parts.push(format!("{head}[{left} more characters not shown]"));
             break;
         }
-        let mut units = head.encode_utf16().count();
-        let fits = rest
-            .char_indices()
-            .find(|(_, c)| {
-                units += c.len_utf16();
-                units > MAX_MESSAGE
-            })
-            .map_or(rest.len(), |(at, _)| at);
+        let room = MAX_MESSAGE - head.encode_utf16().count();
+        let fits = end_of(rest, room);
         let mut cut = fits;
         if fits < rest.len() {
-            let most = &rest[..fits];
-            cut = [most.rfind('\n'), most.rfind(' ')].into_iter().flatten().find(|at| *at > fits / 2).unwrap_or(fits);
+            let (most, half) = (&rest[..fits], end_of(rest, room / 2));
+            cut = [most.rfind('\n'), most.rfind(' ')].into_iter().flatten().find(|at| *at >= half).unwrap_or(fits);
         }
         parts.push(format!("{head}{}", rest[..cut].trim_end()));
         rest = rest[cut..].trim_start_matches(['\n', ' ']);
@@ -311,6 +328,14 @@ mod tests {
         let parts = split(&"😀".repeat(3000));
         assert!(parts.iter().all(|p| units(p) <= MAX_MESSAGE));
         assert_eq!(joined(&parts).chars().count(), 3000);
+
+        // What an owner decides about is never cut, however badly it breaks.
+        for paragraph in [format!("{}\n", "x".repeat(2_048)), format!("{}\n{}", "語".repeat(1_100), "x".repeat(3_100))]
+        {
+            let worst: String = paragraph.repeat(9).chars().take(crate::policy::MAX_SHOWN).collect();
+            let parts = split(&format!("[Claude • Lead]\nJ-00001 plan:v1\n\n{worst}"));
+            assert!(parts.len() <= MAX_PARTS, "{:?}", parts.iter().map(|p| units(p)).collect::<Vec<_>>());
+        }
 
         let parts = split(&"x".repeat(50_000));
         assert_eq!(parts.len(), MAX_PARTS + 1);

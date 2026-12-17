@@ -2,15 +2,25 @@
 
 ## Install as a service (Linux)
 
-Build on the machine itself or on one with the same processor: `cargo build --release`. On a Raspberry Pi use a 64-bit
-system.
+Take the file for your processor from the [releases](https://github.com/nzmcno/AgentMesh/releases) and unpack it, for
+example on a Raspberry Pi with a 64-bit system:
+
+```bash
+curl -fsSLO https://github.com/nzmcno/AgentMesh/releases/latest/download/clawmesh-aarch64-unknown-linux-musl.tar.gz
+```
+
+```bash
+tar -xzf clawmesh-aarch64-unknown-linux-musl.tar.gz && cd clawmesh-*-unknown-linux-musl
+```
+
+The unit and the program are in this folder:
 
 ```bash
 sudo useradd --system --create-home --home-dir /var/lib/clawmesh --shell /bin/bash clawmesh
 ```
 
 ```bash
-sudo install -m 755 target/release/clawmesh /usr/local/bin/clawmesh
+sudo install -m 755 clawmesh /usr/local/bin/clawmesh
 ```
 
 ```bash
@@ -18,15 +28,21 @@ sudo install -d -m 750 -o root -g clawmesh /etc/clawmesh
 ```
 
 ```bash
-sudo install -m 644 deploy/clawmesh.service /etc/systemd/system/clawmesh.service
+sudo install -m 644 clawmesh.service /etc/systemd/system/clawmesh.service
 ```
 
-Put the configuration in `/etc/clawmesh/config.toml` and `CLAWMESH_BOT_TOKEN=...` in `/etc/clawmesh/tokens.env`, without
-`export`. The token file belongs to root with mode 600: systemd reads it, the agents cannot. A `GH_TOKEN` for pull
-requests goes there as well, if you do not use `gh auth login`. Give it access to the one repository only.
+`clawmesh config example` prints a configuration to start from. Put yours in `/etc/clawmesh/config.toml`, and
+`CLAWMESH_BOT_TOKEN=...` in `/etc/clawmesh/tokens.env`, without `export`. The token file belongs to root with mode 600:
+systemd reads it, the agents cannot. A `GH_TOKEN` for pull requests goes there as well, if you do not use `gh auth
+login`. Give it access to the one repository only.
 
-Clone your projects below `/srv/projects` as the service user. Install the agent programs and sign in **as the service
-user**, for example:
+Your projects have a folder of their own. Clone them there as the service user:
+
+```bash
+sudo install -d -o clawmesh -g clawmesh /srv/projects
+```
+
+Install the agent programs and sign in **as the service user**, for example:
 
 ```bash
 sudo -iu clawmesh codex login
@@ -52,7 +68,7 @@ and the user with its home folder. Your projects keep the branches `job/…`.
 |---|---|
 | `clawmesh config check` | Reads the file and says what is wrong with it |
 | `clawmesh doctor` | Folders, projects, checks, skills, token set, programs installed, protocol handshake. Sends no prompt and no message |
-| `clawmesh doctor --online` | Also the bot and its rights in the group, your rights on GitHub, and the plan of Codex |
+| `clawmesh doctor --online` | Also the bot and its rights in the group, your rights on GitHub, whether Git could push, and the plan of Codex |
 | `clawmesh status`, `clawmesh status J-5` | The same as `/jobs` and `/status` |
 | `clawmesh watch` | What is posted, then every new message. Ctrl-C ends it |
 | `journalctl -u clawmesh` | Log. More with `RUST_LOG=debug` |
@@ -61,6 +77,12 @@ Commands need the same user and the same configuration file:
 
 ```bash
 sudo -u clawmesh clawmesh --config /etc/clawmesh/config.toml status
+```
+
+`doctor --online` needs the tokens as well, and those only systemd can read:
+
+```bash
+sudo systemd-run --pty --wait --collect -p User=clawmesh -p EnvironmentFile=/etc/clawmesh/tokens.env -E PATH=/var/lib/clawmesh/.local/bin:/usr/local/bin:/usr/bin:/bin /usr/local/bin/clawmesh --config /etc/clawmesh/config.toml doctor --online
 ```
 
 ### Test of the programs without an account
@@ -77,7 +99,7 @@ cargo build --example fake_agent && cargo test --test e2e offline -- --ignored
 
 This uses your accounts, about five turns of each plan. It checks an answer, a second question, continuing after a
 restart, one of our tools, that a read-only turn cannot write, and cancelling. It works in an empty temporary folder and
-uses neither Telegram nor GitHub.
+uses neither Telegram nor GitHub. Like the test above it needs a copy of this repository and Rust.
 
 ```bash
 CLAWMESH_LIVE_CONFIG=config.toml cargo test --test e2e accounts -- --ignored --nocapture
@@ -123,7 +145,16 @@ lock is certainly abandoned.
 `/cancel` during a push or a merge does not interrupt it. If its answer got lost, the program looks once more on GitHub
 and tells you what it found.
 
+## Where a job starts
+
+For a project on GitHub the program fetches `base_branch` before each new job and starts from that commit. It keeps it
+as `refs/clawmesh/<branch>`. Your own branches, and what `git status` says about them, stay as they are. So commits that
+you have not pushed are not part of a job, and without a connection a new job cannot start.
+
 ## Checks
+
+A check may be a script of the project, such as `argv = ["./scripts/test.sh"]`. The path counts from the top folder of
+the commit that is checked. `check_sandbox` cannot be such a script, because agents could change it.
 
 Each run gets a new folder with exactly the commit, and the folder is deleted afterwards; the output stays in
 `artifact_dir`. So everything is built from scratch. On a small computer, two variables in `check_env_pass` save time if
@@ -149,7 +180,8 @@ there as `state.sqlite3`, start the service. The agents' own sessions and the fo
 backup. If a session is missing, the agent gets what is stored about the job instead.
 
 **After restoring an older copy, look at every open job before you approve anything.** The copy does not know what was
-pushed or merged since.
+pushed or merged since. New jobs get numbers after the last folder or branch that is there, so they do not meet what
+jobs left that the copy does not know.
 
 ## Update
 
@@ -171,4 +203,7 @@ its work first, then set up ClawMesh with a new folder.
 | Codex is refused because of its sign-in | `codex login` with the plan, or accept costs with `allow_api_key = true` |
 | *the agent has no "…" mode* | The agent program renamed its modes. Adjust `read_only_mode` and `write_mode` |
 | *another instance is using …* | The service is already running |
+| *other users can open it* | A folder under `[storage]` was there before and is open to others. Choose one that only the service uses, or `chmod 700` it |
+| Log: *an update was not stored* | Usually a full disk. Nothing is lost: Telegram sends the message again until it is stored |
+| *git push would fail* | Git is signed in as somebody else, or the token may only read. `gh auth status` shows the account |
 | CI never starts | The repository has no CI for pull requests. `allow_no_ci = true` accepts that, `required_ci` names what has to run |

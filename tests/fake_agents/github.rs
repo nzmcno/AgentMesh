@@ -45,7 +45,7 @@ pub fn run() {
     };
     let command = format!("{} {}", args[0], args[1]);
     let answer = match command.as_str() {
-        "repo view" => "WRITE".into(),
+        "repo view" => json!({ "viewerPermission": "WRITE" }).to_string(),
         "pr list" => {
             let fits = pr["head"].as_str().is_some_and(|head| Some(head) == value("--head")) && merged().is_none();
             if fits {
@@ -71,6 +71,14 @@ pub fn run() {
             let draft = dir.join(format!("pr.json.{}", std::process::id()));
             std::fs::write(&draft, new.to_string()).unwrap();
             std::fs::rename(&draft, &file).unwrap();
+            String::new()
+        }
+        "pr edit" => {
+            let mut body = String::new();
+            std::io::stdin().read_to_string(&mut body).unwrap();
+            let mut new = pr.clone();
+            (new["title"], new["body"]) = (json!(value("--title")), json!(body));
+            std::fs::write(&file, new.to_string()).unwrap();
             String::new()
         }
         "pr view" => {

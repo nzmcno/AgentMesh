@@ -48,7 +48,9 @@ pub fn redact(text: &str) -> String {
     mask_private_keys(&mask_bot_tokens(&out))
 }
 
-/// From the first line of a private key to its last one, or to the end.
+/// From the first line of a private key to its last one. If that is missing,
+/// only what can still be a part of the key: whoever writes nothing but a first
+/// line would otherwise make everything after it disappear.
 fn mask_private_keys(text: &str) -> String {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "PRIVATE KEY-----";
@@ -65,10 +67,34 @@ fn mask_private_keys(text: &str) -> String {
             continue;
         };
         out.push_str("[redacted]");
-        rest = tail[head..].find(END).map_or("", |end| &tail[head + end + END.len()..]);
+        let after = &tail[head..];
+        rest = match after.find(END) {
+            Some(end) => &after[end + END.len()..],
+            None => &after[key_length(after)..],
+        };
     }
     out.push_str(rest);
     out
+}
+
+/// How much of `text` can be the inside of a private key.
+fn key_length(text: &str) -> usize {
+    let is_key = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+    // Written into one line, with `\n` between the parts.
+    let same_line = text.find(|c: char| !(is_key(c) || c == '\\')).unwrap_or(text.len());
+    let (mut length, mut end) = (same_line, same_line);
+    for line in text[same_line..].split_inclusive('\n') {
+        // The lines of a change begin with a sign.
+        let inside = line.trim().trim_start_matches(['+', '-', ' ']);
+        let is_head = ["Proc-Type: ", "DEK-Info: "].iter().any(|name| inside.starts_with(name));
+        end += line.len();
+        if is_head || (!inside.is_empty() && inside.chars().all(is_key)) {
+            length = end - (line.len() - line.trim_end().len());
+        } else if !inside.is_empty() {
+            break;
+        }
+    }
+    length
 }
 
 /// Telegram bot tokens, also those of bots we do not know: the number of the
@@ -146,6 +172,12 @@ mod tests {
         let key = format!("a\n{}\nAAAA\nBBBB\n{}\nb", mark("BEGIN"), mark("END"));
         assert_eq!(redact(&key), "a\n[redacted]\nb");
         assert_eq!(redact(&format!("+{}\nAAAA", mark("BEGIN"))), "+[redacted]");
+        // Without its end, only what can be a part of it: the rest is a text
+        // that somebody has to be able to read.
+        let cut = format!("see {}\nProc-Type: 4,ENCRYPTED\n\nAAAA+/\n+BBBB=\n\nThe design is this.", mark("BEGIN"));
+        assert_eq!(redact(&cut), "see [redacted]\n\nThe design is this.");
+        assert_eq!(redact(&format!("\"{}\\nAAAA\", 1", mark("BEGIN"))), "\"[redacted]\", 1");
+        assert_eq!(redact(&format!("quote `{}` here", mark("BEGIN"))), "quote `[redacted]` here");
         let public = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
         assert_eq!(redact(public), public);
     }

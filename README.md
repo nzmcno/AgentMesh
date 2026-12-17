@@ -84,6 +84,8 @@ flowchart TB
   After a repair all of them are needed again.
 - **It ends somewhere.** After three rounds of planning, three repairs or 60 agent turns a job stops and asks you. The
   same failure twice in a row also stops it.
+- **It starts from what is on GitHub now.** A new job gets the newest commit of `base_branch` from there, not the one on
+  your computer. Your own branches do not move. Only a `local_only` project starts from your local branch.
 - **How far it goes is set for each project** with `completion`: `local_only` ends with a tested commit on a branch,
   `pr_only` with a pull request, `manual_merge` with a merge.
 
@@ -139,13 +141,24 @@ that use your own plans, so there is no server to reach.
 
 ## Set up
 
-### 1. Build
+### 1. Install the program
 
-Needs Git and [Rust](https://rustup.rs). The right Rust version is chosen automatically.
+For macOS and Linux, on ARM or x86-64. On a Raspberry Pi use a 64-bit system, on Windows use WSL. Git has to be there.
 
 ```bash
-cargo build --release
+curl -fsSL https://github.com/nzmcno/AgentMesh/releases/latest/download/install.sh | sh
 ```
+
+The [script](scripts/install.sh) downloads the newest version, compares its checksum and puts `clawmesh` into
+`~/.local/bin`. It changes nothing else and starts nothing. The same command updates it. `CLAWMESH_VERSION=0.2.0` in
+front of `sh` chooses a version, `CLAWMESH_INSTALL_DIR` another folder.
+
+**By hand:** take the file for your computer from the [releases](https://github.com/nzmcno/AgentMesh/releases). If you
+have the GitHub CLI, `gh attestation verify <file> --repo nzmcno/AgentMesh` shows that it was built from this
+repository. The programs are not signed for macOS, so a file that you downloaded with a browser is blocked until you run
+`xattr -d com.apple.quarantine clawmesh`.
+
+**From the source:** with [Rust](https://rustup.rs), `cargo install --locked --git https://github.com/nzmcno/AgentMesh`.
 
 ### 2. Create the bot and the group
 
@@ -169,17 +182,21 @@ happens, and what to do on a machine without a browser.
 | OpenCode | [OpenCode](https://opencode.ai/docs/) **2 or newer**, `npm install -g @opencode/cli` (the old package `opencode-ai` stays at version 1) | `opencode auth login` |
 | AGY | [Antigravity CLI](https://antigravity.google/docs/install/) **1.5.28 or newer** | `agy login` |
 
-For pull requests you also need the [GitHub CLI](https://cli.github.com) and `gh auth login`.
+For pull requests you also need the [GitHub CLI](https://cli.github.com) and `gh auth login`, or a token in `GH_TOKEN`.
+Git pushes with the same sign-in if it has none of its own.
 
 ### 4. Configure
 
 ```bash
-cp config.example.toml config.toml
+clawmesh config example > config.toml
 ```
 
 Set `allowed_chat_ids`, `owner_user_ids` and your projects, and `enabled = false` for agents you do not use. The file
-explains every setting. The token does not belong in it. Put it in the environment, for example in `tokens.env`, which
-Git ignores:
+explains every setting. The token does not belong in it. Put it in the environment, for example in `tokens.env`:
+
+```bash
+touch tokens.env && chmod 600 tokens.env
+```
 
 ```bash
 export CLAWMESH_BOT_TOKEN=...
@@ -194,22 +211,18 @@ does not start.
 Checks the file, the projects, the programs and the protocol handshake. It sends no prompt and no message:
 
 ```bash
-source tokens.env && target/release/clawmesh doctor
+source tokens.env && clawmesh doctor
 ```
 
-With `--online` it also asks Telegram, GitHub and Codex whether they accept the sign-in.
-
-Tests the real agents once. This uses about five turns of each plan:
-
-```bash
-CLAWMESH_LIVE_CONFIG=config.toml cargo test --test e2e accounts -- --ignored --nocapture
-```
+With `--online` it also asks Telegram, GitHub and Codex whether they accept the sign-in, and Git whether it could push.
 
 Starts the service, Ctrl-C stops it:
 
 ```bash
-source tokens.env && target/release/clawmesh run
+source tokens.env && clawmesh run
 ```
+
+All commands read `config.toml` in the current folder, or the file after `--config`.
 
 Begin with a test repository and `completion = "local_only"`. For a machine that runs all the time, see the
 [runbook](docs/runbook.md). It also covers backup, updates and troubleshooting.
@@ -372,8 +385,8 @@ Known limits:
 - Everyone in `owner_user_ids` can approve everything. There are no roles.
 - If the service or an agent dies while it writes, you decide whether the unfinished changes are used. They are never
   used or deleted silently.
-- If the connection breaks while a message is sent, it can be missing in Telegram, because it is not sent twice.
-  `/status` always shows the true state.
+- If the connection breaks while a message is sent, it is sent again, so it can appear twice. A topic is never created
+  twice without asking you. `/status` always shows the true state.
 - Only Codex tells how it is billed. Claude, OpenCode and AGY do not.
 - One agent at a time writes in a job. To work in parallel, start several jobs.
 - Checks build everything from scratch each time, see the [runbook](docs/runbook.md#checks).
@@ -396,7 +409,7 @@ With `codex` and `opencode` 2 installed, `cargo test --test e2e offline -- --ign
 without an account and without a network.
 
 More: [how the agents are connected, and why](docs/adr/0001-agent-integration.md), [research](docs/research.md),
-[security](docs/security.md), [benchmark](docs/benchmark.md), [runbook](docs/runbook.md).
+[security](docs/security.md), [benchmark](docs/benchmark.md), [runbook](docs/runbook.md), [changes](CHANGELOG.md).
 
 The Rust guides in `.agents/skills/` are for coding agents that work on this repository. They come from other projects
 and keep their own licenses, see [SOURCES.md](.agents/skills/SOURCES.md).

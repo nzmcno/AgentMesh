@@ -121,7 +121,9 @@ impl Telegram {
     fn call(&self, method: &str, body: Value) -> Option<(u16, Value)> {
         let ok = |result: Value| Some((200, json!({ "ok": true, "result": result })));
         let mut state = self.lock();
-        let failure = if state.failures.front().is_some_and(|(m, _)| m == method) {
+        let text = body["text"].as_str().unwrap_or_default();
+        let fits = |m: &str| m.split_once(' ').map_or(m == method, |(m, words)| m == method && text.contains(words));
+        let failure = if state.failures.front().is_some_and(|(m, _)| fits(m)) {
             state.failures.pop_front().map(|(_, f)| f)
         } else {
             None
@@ -232,6 +234,7 @@ impl Telegram {
         self.lock().id()
     }
 
+    /// `method` may be followed by words that the text of the message has.
     pub fn fail_next(&self, method: &str, failure: Failure) {
         self.lock().failures.push_back((method.to_lowercase(), failure));
     }

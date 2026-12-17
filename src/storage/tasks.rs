@@ -442,6 +442,11 @@ pub fn save_session(
     Ok(())
 }
 
+pub fn forget_session(c: &Connection, job: JobId, agent: Agent, lane: Lane) -> Result<()> {
+    c.execute("DELETE FROM sessions WHERE job = ?1 AND agent = ?2 AND lane = ?3", params![job, agent, lane])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

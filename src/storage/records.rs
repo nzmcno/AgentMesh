@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{json_col, to_json};
-use crate::domain::{ActionId, Agent, Gate, GateState, JobId, Stage, TaskId, hash, new_id, now_ms};
+use crate::domain::{ActionId, ActionState, Agent, Gate, GateState, JobId, Stage, TaskId, hash, new_id, now_ms};
 
 // ---- artifacts -------------------------------------------------------------------
 
@@ -282,7 +282,7 @@ pub struct Action {
     pub job: JobId,
     pub target: String,
     pub attempts: i64,
-    pub running: bool,
+    pub state: ActionState,
 }
 
 /// Write down what is going to be done, before it is done.
@@ -299,13 +299,12 @@ pub fn intend(c: &Connection, job: JobId, target: &str, pause_ms: i64) -> Result
 fn actions(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Action>> {
     let mut stmt = c.prepare(sql)?;
     let rows = stmt.query_map(params, |r| {
-        let state: String = r.get("state")?;
         Ok(Action {
             id: r.get("id")?,
             job: r.get("job")?,
             target: r.get("target")?,
             attempts: r.get("attempts")?,
-            running: state == "running",
+            state: r.get("state")?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -314,6 +313,11 @@ fn actions(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<V
 /// What a job still has to do, or is doing.
 pub fn open_actions(c: &Connection, job: JobId) -> Result<Vec<Action>> {
     actions(c, "SELECT * FROM actions WHERE job = ?1 AND state IN ('queued', 'running') ORDER BY id", [job])
+}
+
+/// Everything a job ever did, or is going to do.
+pub fn actions_of(c: &Connection, job: JobId) -> Result<Vec<Action>> {
+    actions(c, "SELECT * FROM actions WHERE job = ?1 ORDER BY id", [job])
 }
 
 pub fn due_actions(c: &Connection, now: i64) -> Result<Vec<Action>> {

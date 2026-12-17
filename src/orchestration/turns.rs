@@ -11,7 +11,6 @@ use crate::agents::{ErrorKind, TurnError};
 use crate::domain::evidence::Report;
 use crate::domain::{Access, Agent, Gate, JobState, Role, Stage, TaskId, TaskState, clip, hash, new_id, now_ms};
 use crate::messaging::tools::{Call, read_reply};
-use crate::redact::redact;
 use crate::sessions::WorkerKey;
 use crate::skills;
 use crate::storage::jobs::{self, Job};
@@ -148,13 +147,18 @@ impl Engine<'_> {
 
     /// Whether a task, or the one it was made for, was asked for by the owner.
     fn is_for_owner(&self, task: &Task) -> Result<bool> {
-        let mut origin = task.origin;
+        Ok(self.first_of(task)?.0 == Origin::Owner)
+    }
+
+    /// Who asked for the task in the first place, and who was asked.
+    pub(super) fn first_of(&self, task: &Task) -> Result<(Origin, Role)> {
+        let mut first = (task.origin, task.role);
         let mut parent = task.parent;
         while let Some(id) = parent {
             let task = tasks::load(self.c, id)?;
-            (origin, parent) = (task.origin, task.parent);
+            (first, parent) = ((task.origin, task.role), task.parent);
         }
-        Ok(origin == Origin::Owner)
+        Ok(first)
     }
 
     // ---- starting ---------------------------------------------------------------------
@@ -269,7 +273,7 @@ impl Engine<'_> {
     }
 
     fn succeeded(&mut self, job: &mut Job, task: &Task, text: &str) -> Result<()> {
-        let reply = read_reply(&redact(text));
+        let reply = read_reply(text);
         let mut answers = vec![];
         for call in reply.calls {
             // These give something back that the agent wants to see.
@@ -562,6 +566,9 @@ impl Engine<'_> {
     /// Change the lead. Calls of the former one are refused from now on.
     pub(super) fn hand_over(&mut self, job: &mut Job, next: Agent, why: &str) -> Result<()> {
         let former = job.lead.replace(next);
+        // If it has led before, its old session knows nothing of what happened
+        // since. A new one is told everything.
+        tasks::forget_session(self.c, job.id, next, Role::Lead.lane())?;
         job.lead_epoch += 1;
         job.next_lead = None;
         self.save(job)?;

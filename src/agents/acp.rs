@@ -244,10 +244,14 @@ impl Acp {
         })?;
         self.capabilities = reply.agent_capabilities;
         // Version 1 runs plugins from a project's own folder before it asks
-        // anybody, whatever its settings say.
+        // anybody, whatever its settings say. One that does not tell may be it.
         let version = reply.agent_info.map_or(String::new(), |info| info.version);
-        if cx.agent == domain::Agent::OpenCode && version.starts_with("1.") {
-            let why = format!("OpenCode {version} runs code of a project without asking; version 2 is needed");
+        let first: Option<u32> = version.split('.').next().and_then(|number| number.parse().ok());
+        if cx.agent == domain::Agent::OpenCode && first.is_none_or(|number| number < 2) {
+            let why = format!(
+                "OpenCode {} runs code of a project without asking; version 2 is needed",
+                if version.is_empty() { "of an unknown version" } else { &version }
+            );
             return Err(TurnError::new(ErrorKind::Unsupported, why));
         }
         Ok(())
@@ -310,10 +314,14 @@ impl Acp {
             let reply = self.drive_raw(request, deadline, &turn.cancel, None, None).await?;
             reply.map(|r| Modes::offered(r.modes, r.config_options))
         } else if self.capabilities.load_session {
-            // Replays the history as updates, which `drive` discards here.
+            // Replays the history as updates, which nobody wants here.
             let request = LoadSessionRequest::new(id, cwd).mcp_servers(tool_servers(cx)).meta(claude_options(cx));
             let request = self.cx.send_request(request).block_task();
             let reply = self.drive_raw(request, deadline, &turn.cancel, None, None).await?;
+            // What is still in the queue would become a part of the next answer.
+            while let Ok(item) = self.incoming.try_recv() {
+                self.handle(item, None).await;
+            }
             reply.map(|r| Modes::offered(r.modes, r.config_options))
         } else {
             return Ok(None);

@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::health::{Health, State};
 use crate::config::Config;
-use crate::domain::Agent;
+use crate::domain::{Agent, JobId};
 use crate::messaging::mcp;
 use crate::orchestration::Env;
 use crate::orchestration::coordinator::Coordinator;
@@ -18,6 +18,7 @@ use crate::redact::register;
 use crate::sessions::{ToolAccess, ToolKeys};
 use crate::storage::{self, Store};
 use crate::telegram::{self, Controller};
+use crate::workspace;
 
 /// Create the folders of the service, readable by this user only.
 pub fn prepare_folders(cfg: &Config) -> Result<()> {
@@ -28,13 +29,28 @@ pub fn prepare_folders(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// One that is there already keeps its rights: somebody else may need them.
 fn private_folder(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let mode = std::fs::metadata(dir)?.permissions().mode();
-    ensure!(mode & 0o077 == 0, "other users can open it ({:o})", mode & 0o777);
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+    ensure!(mode & 0o077 == 0, "other users can open it ({mode:o}); choose a folder of its own, or use chmod 700");
     Ok(())
+}
+
+/// The last job that left something behind, in a folder or as a branch.
+async fn last_job(cfg: &Config) -> Result<Option<JobId>> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(&cfg.storage.workspace_dir)? {
+        found.extend(entry?.file_name().to_str().and_then(|name| name.parse::<JobId>().ok()));
+    }
+    for (name, project) in &cfg.projects {
+        match workspace::last_job(&project.path).await {
+            Ok(last) => found.extend(last),
+            Err(e) => tracing::warn!(project = name, error = format!("{e:#}"), "cannot look at its branches"),
+        }
+    }
+    Ok(found.into_iter().max_by_key(|id| id.0))
 }
 
 /// Run until the process is told to stop.
@@ -56,6 +72,10 @@ pub async fn run(cfg: Config) -> Result<()> {
     store
         .tx(move |c| projects.projects.iter().try_for_each(|(name, p)| storage::save_project(c, name, &p.path)))
         .await?;
+
+    if let Some(last) = last_job(&cfg).await? {
+        store.tx(move |c| storage::number_after(c, last)).await?;
+    }
 
     let health = Health::probe(&cfg);
     for agent in Agent::ALL.iter().filter(|a| health.state(**a) != State::Disabled) {

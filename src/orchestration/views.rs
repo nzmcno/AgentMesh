@@ -6,6 +6,7 @@ use std::fmt::Write;
 use super::{Engine, prompts};
 use crate::domain::evidence::{Plan, PrText, Report, Research, Review, Severity};
 use crate::domain::{Agent, JobId, JobState, Mode, Outcome, TaskState, clip, short};
+use crate::policy;
 use crate::redact::redact;
 use crate::storage::jobs::{self, Job};
 use crate::storage::records::{self, Artifact};
@@ -198,7 +199,8 @@ impl Engine<'_> {
                 (job.title.clone(), plan.map(|p| format!("{}\n\n{}", p.problem, p.design)).unwrap_or_default())
             }
         };
-        Ok((redact(&clip(&title, 120)), redact(body.trim())))
+        // The owner reads what is published: nothing in it may be hidden.
+        Ok((redact(&policy::visible(&clip(&title, 120))), redact(&policy::visible(body.trim()))))
     }
 
     /// The same with what the runtime knows, for GitHub.

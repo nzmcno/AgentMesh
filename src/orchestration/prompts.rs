@@ -67,7 +67,7 @@ pub fn wanted(job: &Job, task: &Task) -> Option<&'static str> {
         (Role::Lead, Stage::Plan) if task.origin == Origin::Workflow => {
             Some(if job.mode == Mode::Research { "research" } else { "plan" })
         }
-        (Role::Lead, Stage::Pr) => Some("pr_text"),
+        (Role::Lead, Stage::Pr) if task.origin == Origin::Workflow => Some("pr_text"),
         (Role::Planner, _) => Some("plan"),
         (Role::PlanReviewer | Role::CodeReviewer, _) => Some("review"),
         _ => None,

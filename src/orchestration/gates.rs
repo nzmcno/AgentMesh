@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::{Effect, Engine, actions::Action, prompts};
+use crate::domain::evidence::Review;
 use crate::domain::{
     Agent, Completion, Gate, GateState, JobId, JobState, Stage, TaskId, TaskState, clip, millis, now_ms, short,
 };
@@ -97,6 +98,8 @@ impl Engine<'_> {
             expires_ms: now_ms() + hours * 3_600_000,
         };
         let id = records::ask(self.c, &new)?;
+        // Agents wrote parts of it.
+        let text = policy::visible(text);
         let text = format!("🔔 {text}\n\nCode {}, open for {hours} h.", code(&id));
         let buttons = buttons(&id, choices);
         if gate == Gate::Topic {
@@ -150,12 +153,17 @@ impl Engine<'_> {
         let kind = if job.stage == Stage::PlanReview { records::PLAN_REVIEW } else { records::CODE_REVIEW };
         let last = records::artifacts(self.c, job.id, kind)?.pop();
         let who = last.as_ref().and_then(records::creator).map_or("the author", Agent::label);
-        Ok(match last {
-            Some(review) if !review.independent => format!(
-                "Only {who} could review this, and {who} wrote it. That is weaker than a review by another agent. \
-                 Accept it?"
-            ),
-            _ => "The review still has findings. Accept the work as it is, or try another round?".into(),
+        let passes = last.as_ref().is_some_and(|a| a.parse::<Review>().is_ok_and(|r| r.passes()));
+        let weak = format!("Only {who} could review this, and {who} wrote it.");
+        let is_weak = last.is_some_and(|review| !review.independent);
+        Ok(match (is_weak, passes) {
+            (true, true) => format!("{weak} That is weaker than a review by another agent. Accept it?"),
+            (true, false) => {
+                format!(
+                    "{weak} Even so, the review still has findings. Accept the work as it is, or try another round?"
+                )
+            }
+            (false, _) => "The review still has findings. Accept the work as it is, or try another round?".into(),
         })
     }
 
@@ -254,7 +262,12 @@ impl Engine<'_> {
             (Gate::PushPr | Gate::Merge, CHANGE) => return self.want_changes(job, words, Want::Code),
             (Gate::PushPr, ENOUGH) => job.completion = Completion::LocalOnly,
             (Gate::Merge, ENOUGH) => job.completion = Completion::PrOnly,
-            (Gate::Review, NO) => return self.retry(job),
+            (Gate::Review, NO) => {
+                if !words.trim().is_empty() {
+                    self.tell_lead(job, tasks::OWNER, &approval.id, words)?;
+                }
+                return self.retry(job);
+            }
             (Gate::Decision, _) => {
                 let answer = target["options"][choice.parse::<usize>().unwrap_or(0)].as_str().unwrap_or(choice);
                 let question = target["question"].as_str().unwrap_or_default();
@@ -390,15 +403,17 @@ impl Engine<'_> {
                 self.tell_lead(&job, tasks::CONTROLLER, &approval.id, &body)?;
                 self.wake(&mut job, approval.target["task"].as_i64().map(TaskId))
             }
-            Gate::Topic if job.thread_id.is_none() => {
+            Gate::Topic => {
                 let text = format!(
                     "it has no topic. /retry {id} creates another one, and /bind {id} takes the topic where you write it"
                 );
-                self.block(&mut job, &text)
+                self.stays_without_topic(&mut job, &text)
             }
-            Gate::Plan | Gate::Review | Gate::PushPr | Gate::Merge | Gate::Interrupted
-                if job.state == JobState::WaitingApproval =>
-            {
+            Gate::Plan | Gate::Review | Gate::PushPr | Gate::Merge if job.state == JobState::WaitingApproval => {
+                self.block(&mut job, "you did not answer in time. /retry asks again")
+            }
+            // A writer waits for this, whatever else the job does meanwhile.
+            Gate::Interrupted if !matches!(job.state, JobState::Paused | JobState::Blocked) => {
                 self.block(&mut job, "you did not answer in time. /retry asks again")
             }
             _ => Ok(()),
@@ -493,7 +508,8 @@ fn is_step(gate: Gate) -> bool {
 }
 
 fn buttons(id: &str, choices: &[(&str, &str)]) -> Vec<Button> {
-    let make = |(choice, label): &(&str, &str)| Button { text: (*label).into(), data: policy::button(id, choice) };
+    let make =
+        |(choice, label): &(&str, &str)| Button { text: policy::visible(label), data: policy::button(id, choice) };
     choices.iter().map(make).collect()
 }
 

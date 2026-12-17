@@ -46,7 +46,9 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         migrate(&mut conn, Some(path))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Telegram forgets a message once we say that we have it, so a commit
+        // has to survive a power cut.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
 
         let (work, mut queue) = mpsc::channel::<Work>(256);
@@ -186,6 +188,17 @@ pub fn save_project(c: &Connection, id: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// New jobs get higher numbers than this one. Its folder and branch may still
+/// be there although this database, an older copy or a new one, does not know
+/// it.
+pub fn number_after(c: &Connection, last: JobId) -> Result<()> {
+    let known = c.execute("UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'jobs'", [last])?;
+    if known == 0 {
+        c.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('jobs', ?1)", [last])?;
+    }
+    Ok(())
+}
+
 /// Note an update before anything is done about it. False if it was handled
 /// before, in which case nothing may be done.
 pub fn first_time(c: &Connection, bot: i64, update: i64, message: Option<i32>) -> Result<bool> {
@@ -203,12 +216,6 @@ pub fn dispose(c: &Connection, bot: i64, update: i64, job: Option<JobId>, what: 
         params![bot, update, job, what],
     )?;
     Ok(())
-}
-
-/// Where long polling goes on after a restart.
-pub fn next_offset(c: &Connection, bot: i64) -> Result<i64> {
-    let last: Option<i64> = c.query_row("SELECT max(update_id) FROM ingress WHERE bot_id = ?1", [bot], |r| r.get(0))?;
-    Ok(last.map_or(0, |id| id + 1))
 }
 
 #[derive(Debug)]
@@ -249,12 +256,7 @@ pub fn purge(c: &Connection, before_ms: i64) -> Result<Vec<JobId>> {
     for job in &jobs {
         c.execute("DELETE FROM jobs WHERE id = ?1", [job])?;
     }
-    // The newest update stays: it says where polling goes on.
-    c.execute(
-        "DELETE FROM ingress WHERE received_ms < ?1
-         AND update_id < (SELECT max(update_id) FROM ingress AS newest WHERE newest.bot_id = ingress.bot_id)",
-        [before_ms],
-    )?;
+    c.execute("DELETE FROM ingress WHERE received_ms < ?1", [before_ms])?;
     c.execute(
         "DELETE FROM outbox WHERE job IS NULL AND state NOT IN ('queued', 'held') AND created_ms < ?1",
         [before_ms],
@@ -269,13 +271,17 @@ mod tests {
     #[test]
     fn an_update_is_taken_once() {
         let c = in_memory();
-        assert_eq!(next_offset(&c, 1).unwrap(), 0);
         assert!(first_time(&c, 1, 10, Some(5)).unwrap());
         assert!(!first_time(&c, 1, 10, Some(5)).unwrap());
         assert!(first_time(&c, 2, 10, None).unwrap(), "another bot counts for itself");
-        assert_eq!(next_offset(&c, 1).unwrap(), 11);
-        purge(&c, now_ms() + 1).unwrap();
-        assert_eq!(next_offset(&c, 1).unwrap(), 11, "cleaning up does not forget the place");
+    }
+
+    #[tokio::test]
+    async fn a_commit_survives_a_power_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.db")).unwrap();
+        let level = store.tx(|c| Ok(c.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0))?)).await;
+        assert_eq!(level.unwrap(), 2, "FULL: the disk has it before we say so");
     }
 
     #[tokio::test]

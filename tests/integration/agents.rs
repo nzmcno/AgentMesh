@@ -214,6 +214,27 @@ fn idle_agents_are_closed_and_their_session_continues_later() {
 }
 
 #[test]
+fn what_a_session_tells_again_is_not_an_answer() {
+    let setup = Setup {
+        orchestration: "idle_session_seconds = 1\nlead_priority = [\"opencode\"]",
+        agents: &["opencode", "codex"],
+        ..Setup::default()
+    };
+    let mesh = Mesh::with(setup, |mesh| mesh.options("opencode", json!({ "replay": 300 })));
+    mesh.rules("opencode", json!([{ "when": "The owner has written to you", "do": [{ "say": "Understood." }] }]));
+    let job = mesh.job("Write fix.txt");
+    mesh.post_in(Some(job.thread), "Approve plan:v1?");
+    for (round, question) in ["Is it safe?", "And now?", "Still?"].into_iter().enumerate() {
+        mesh.event("opencode", "eof", round + 1);
+        mesh.say(Some(job.thread), question);
+        let answered = || mesh.telegram.sent().iter().filter(|s| s.text.contains("Understood.")).count() > round;
+        wait("the answer", || answered().then_some(()));
+    }
+    let sent = mesh.telegram.sent();
+    assert!(sent.iter().all(|s| !s.text.contains("An old word")), "{sent:?}");
+}
+
+#[test]
 fn noise_and_other_protocol_versions_do_no_harm() {
     let mesh = Mesh::with(Setup::default(), |mesh| mesh.options("claude", json!({ "version": 2 })));
     let plan = serde_json::from_str::<serde_json::Value>(crate::support::TEAM).unwrap()[0]["do"].clone();
@@ -231,6 +252,15 @@ fn noise_and_other_protocol_versions_do_no_harm() {
 fn an_agent_version_that_is_not_safe_gets_no_prompt() {
     let setup = Setup { orchestration: "lead_priority = [\"opencode\", \"codex\"]", ..Setup::default() };
     let mesh = Mesh::with(setup, |mesh| mesh.options("opencode", json!({ "release": "1.19.4" })));
+    let job = mesh.job("Write fix.txt");
+    mesh.post_in(Some(job.thread), "version 2 is needed");
+    mesh.post_in(Some(job.thread), "Approve plan:v1?");
+    assert!(mesh.prompts("opencode").is_empty());
+    drop(mesh);
+
+    // It does not say which one it is.
+    let setup = Setup { orchestration: "lead_priority = [\"opencode\", \"codex\"]", ..Setup::default() };
+    let mesh = Mesh::with(setup, |mesh| mesh.options("opencode", json!({ "release": "" })));
     let job = mesh.job("Write fix.txt");
     mesh.post_in(Some(job.thread), "version 2 is needed");
     mesh.post_in(Some(job.thread), "Approve plan:v1?");

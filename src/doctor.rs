@@ -8,14 +8,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::process::Spec;
 use crate::agents::{self, Connection, Context, TurnError, acp, codex, process};
-use crate::config::{AgentSettings, Config, Project, resolve_command};
+use crate::config::{self, AgentSettings, Config, Project, resolve_command};
 use crate::domain::{Agent, Completion, clip};
 use crate::redact::redact;
 use crate::service::prepare_folders;
 use crate::skills::Shelf;
 use crate::storage::Store;
 use crate::telegram::Controller;
-use crate::verification::github;
+use crate::verification::github::GitHub;
 use crate::workspace;
 
 /// How far the check may go.
@@ -102,8 +102,8 @@ async fn check_project(project: &Project) -> Result<String> {
         let Some(check) = project.commands.get(name) else { continue };
         let program = project.check_sandbox.first().or(check.argv.first());
         let program = program.with_context(|| format!("check {name} has no command"))?;
-        // One with a folder in its name belongs to the repository.
-        let is_there = program.contains('/') || resolve_command(program).is_some();
+        // One such as ./scripts/test.sh belongs to the repository.
+        let is_there = config::is_of_repository(program) || resolve_command(program).is_some();
         ensure!(is_there, "check {name}: {program} was not found");
     }
     let checks = match &project.required_checks[..] {
@@ -114,21 +114,13 @@ async fn check_project(project: &Project) -> Result<String> {
 }
 
 async fn check_github(cfg: &Config, project: &Project, reach: Reach) -> Result<String> {
-    let name = &cfg.integration.github_cli;
-    let program = resolve_command(name).with_context(|| format!("{name} was not found"))?;
-    let repo = project.github.as_deref().context("github = \"owner/name\" is missing")?;
-    github::check_remote(&project.path, &project.remote, repo).await?;
+    let github = GitHub::new(cfg, project)?;
+    let repo = project.github.as_deref().unwrap_or_default();
     if reach == Reach::Local {
-        return Ok(format!("{repo} through {name}, sign-in not checked, use --online"));
+        github.check_remote().await?;
+        return Ok(format!("{repo} through {}, sign-in not checked, use --online", cfg.integration.github_cli));
     }
-    let args = ["repo", "view", repo, "--json", "viewerPermission", "--jq", ".viewerPermission"];
-    let pass = workspace::REMOTE_ENV.iter().map(|s| (*s).to_owned()).collect();
-    let spec = Spec { env_pass: pass, ..Spec::plain(program, &args) };
-    let ended = process::run(&spec, &project.path, Duration::from_secs(30), 2_000).await?;
-    let text = String::from_utf8_lossy(&ended.output).trim().to_owned();
-    ensure!(ended.code == Some(0), "{name}: {}", clip(&text, 300));
-    ensure!(["ADMIN", "MAINTAIN", "WRITE"].contains(&text.as_str()), "you may only {text} {repo}");
-    Ok(format!("{repo}, you may {text}"))
+    Ok(format!("{repo}, you may {} and push", github.check_access().await?))
 }
 
 async fn check_agent(cfg: &Config, agent: Agent, settings: &AgentSettings, reach: Reach) -> Result<String> {

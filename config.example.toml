@@ -110,7 +110,7 @@ allow_untrusted_skill_scripts = false
 
 [projects.example]
 path = "/srv/projects/example"
-base_branch = "main"
+base_branch = "main"                # jobs start from it, as it is on GitHub
 completion = "manual_merge"         # local_only, pr_only or manual_merge
 github = "owner/example"            # checked against the remote before a push
 allowed_agents = ["claude", "codex", "opencode", "agy"]
@@ -127,6 +127,7 @@ allow_unsandboxed_checks = true
 # allow_agent_files = false
 # quick_skips_plan_approval = false
 
+# A program from PATH, or a script of the project such as "./scripts/test.sh".
 [projects.example.commands.fmt]
 argv = ["cargo", "fmt", "--all", "--", "--check"]
 

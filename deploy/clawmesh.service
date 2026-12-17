@@ -21,7 +21,7 @@ ProtectSystem=strict
 ProtectHome=tmpfs
 PrivateTmp=true
 # The state, and the projects. Git writes worktree data into a project's .git.
-ReadWritePaths=/var/lib/clawmesh /srv/projects
+ReadWritePaths=/var/lib/clawmesh -/srv/projects
 MemoryHigh=2G
 
 [Install]

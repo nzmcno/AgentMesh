@@ -70,6 +70,8 @@ enum Command {
 enum ConfigCommand {
     /// Read the file and say what is wrong with it
     Check,
+    /// Print an example that explains every setting
+    Example,
 }
 
 fn job_id(text: &str) -> Result<JobId, &'static str> {
@@ -94,6 +96,10 @@ fn main() -> ExitCode {
 }
 
 fn start(cli: Cli) -> Result<ExitCode> {
+    if matches!(cli.command, Command::Config(ConfigCommand::Example)) {
+        print!("{}", include_str!("../config.example.toml"));
+        return Ok(ExitCode::SUCCESS);
+    }
     let threads = if matches!(cli.command, Command::Run) { 2 } else { 1 };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
     if matches!(cli.command, Command::Mcp) {
@@ -119,7 +125,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
             Command::Config(ConfigCommand::Check) => {
                 println!("{} is fine: {} projects", cli.config.display(), cfg.projects.len());
             }
-            Command::Mcp => {}
+            Command::Config(ConfigCommand::Example) | Command::Mcp => {}
         }
         Ok(ExitCode::SUCCESS)
     })

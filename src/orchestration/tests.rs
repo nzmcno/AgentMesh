@@ -79,6 +79,7 @@ impl World {
             message_id: i32::try_from(self.update).unwrap(),
             forwarded: false,
             topic_name: None,
+            reply_to: None,
             text: text.into(),
         }
     }

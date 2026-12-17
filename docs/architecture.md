@@ -47,9 +47,10 @@ flowchart TB
 
 1. `receive` drops everything that is not from an owner in an allowed group, without an answer.
 2. The update number is stored in the same transaction as its effect. The same update twice has one effect.
-3. In General it creates a job and a row for its topic. **No agent starts before the topic exists.**
-4. `sendMessage` and `createForumTopic` have no key against repetition. If an answer gets lost, a message counts as sent
-   and is not repeated, and for a topic you are asked.
+3. In General it creates a job and a row for its topic. **No agent starts before the topic exists.** Telegram is told
+   that it may forget an update only after that. If it cannot be stored, it is fetched again.
+4. `sendMessage` and `createForumTopic` have no key against repetition. If an answer gets lost, a message is sent again
+   and may appear twice, and for a topic you are asked.
 5. The engine plans tasks; the coordinator starts as many turns as the limits allow, one for each job in turn.
 
 ## Jobs, stages and tasks

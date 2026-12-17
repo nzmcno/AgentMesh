@@ -537,3 +537,302 @@ fn what_agents_write_is_data_wherever_it_comes_back() {
         assert!(open > close, "it got out of its box:\n{prompt}");
     }
 }
+
+// ---- the owner is heard, and told the truth -----------------------------------------------------------
+
+#[test]
+fn a_topic_of_the_owners_choice_lets_the_job_go_on() {
+    // Before it has begun: Telegram never answered, or refused.
+    for is_refused in [false, true] {
+        let mut w = World::new(LOCAL);
+        w.write(None, "Fix it");
+        let job = w.last_job();
+        if is_refused {
+            w.engine(|e| e.topic_refused(job.id, "no rights"));
+        } else {
+            w.engine(|e| e.topic_unknown(job.id));
+            w.expire("topic");
+            w.engine(|e| e.expire_old());
+        }
+        assert_eq!(w.load(job.id).state, JobState::Blocked);
+        w.write(Some(300), &format!("/bind {}", job.id));
+        w.act();
+        w.turn(Agent::Claude, Role::Lead);
+    }
+    // In the middle of the work.
+    for is_refused in [false, true] {
+        let mut w = World::new(LOCAL);
+        let job = w.job("Fix it");
+        w.engine(|e| e.topic_lost(job.id, -1, "deleted"));
+        if is_refused {
+            w.write(None, &format!("/retry {}", job.id));
+            w.engine(|e| e.topic_refused(job.id, "no rights"));
+        } else {
+            w.expire("topic");
+            w.engine(|e| e.expire_old());
+        }
+        assert!(w.start().is_empty());
+        assert!(w.posts().last().unwrap().contains("/bind"), "{:?}", w.posts().last());
+        w.write(Some(300), &format!("/bind {}", job.id));
+        w.turn(Agent::Claude, Role::Lead);
+    }
+}
+
+#[test]
+fn a_leftover_post_does_not_take_the_new_topic_away() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    // One is on its way to the old topic when the job gets another one.
+    let of_job = |p: &outbox::Post| p.kind == outbox::Kind::Message && p.thread_id.is_some();
+    let late = loop {
+        let post = outbox::next(&w.c, now_ms()).unwrap().unwrap();
+        outbox::sending(&w.c, post.id).unwrap();
+        if of_job(&post) {
+            break post;
+        }
+        outbox::sent(&w.c, post.id, Some(1)).unwrap();
+    };
+    w.engine(|e| e.topic_lost(job.id, -1, "deleted"));
+    w.write(Some(300), &format!("/bind {}", job.id));
+    w.engine(|e| e.no_topic(job.id, &late, "message thread not found"));
+    let after = w.load(job.id);
+    assert_eq!((after.topic, after.thread_id), (Topic::Open, Some(300)));
+    // It is sent to the new one instead.
+    let again = std::iter::from_fn(|| {
+        let post = outbox::next(&w.c, now_ms()).unwrap()?;
+        outbox::sent(&w.c, post.id, Some(1)).unwrap();
+        Some(post)
+    });
+    let again: Vec<outbox::Post> = again.collect();
+    assert!(again.iter().any(|p| p.id == late.id && p.thread_id == Some(300)), "{again:?}");
+}
+
+#[test]
+fn a_question_about_files_that_runs_out_does_not_leave_the_job_hanging() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.planned();
+    w.tap(&job, Gate::Plan, YES);
+    w.fails(Agent::Codex, Role::Implementer, ErrorKind::Crashed);
+    let order = w.orders().remove(0);
+    w.end(&order, Ok(files(BASE, &["M a.rs"])));
+    // Meanwhile the owner wants something else.
+    w.write(job.thread_id, "That is the wrong way");
+    let (lead, _) = w.turn(Agent::Claude, Role::Lead);
+    w.tool(lead, "propose_transition", json!({ "to": "plan", "reason": "It is wrong" })).unwrap();
+    w.finish(lead, Ok("I make a new plan.".into()));
+    w.expire("interrupted");
+    w.engine(|e| e.expire_old());
+    assert_eq!(w.load(job.id).state, JobState::Blocked);
+    w.write(job.thread_id, "/retry");
+    let order = w.orders().remove(0);
+    assert!(matches!(order.action, Action::Inspect { .. }), "{:?}", order.action);
+}
+
+#[test]
+fn a_merge_that_was_given_up_is_looked_up_when_the_job_is_cancelled() {
+    let mut w = World::new(FULL);
+    let job = w.job("Fix it");
+    w.pushed(&job);
+    w.tap(&job, Gate::Merge, YES);
+    while let Some(order) = w.orders().pop() {
+        w.end(&order, Err("timeout"));
+        w.at_once();
+    }
+    assert_eq!(w.load(job.id).state, JobState::Blocked);
+    w.write(job.thread_id, "/cancel");
+    let order = w.orders().remove(0);
+    assert_eq!(order.action, Action::LookUp);
+    let pr = Pr { number: 5, url: "https://github.com/example/demo/pull/5".into() };
+    w.end(&order, Ok(Done::Found(Some(Found { pr, merged: Some(sha(7)) }))));
+    assert_eq!(w.load(job.id).merge_sha, Some(sha(7)));
+    assert!(w.said("The merge had already happened") && !w.said("The pull request stays as it is"));
+
+    // After an answer of GitHub no second look is needed.
+    let mut w = World::new(FULL);
+    let job = w.job("Fix it");
+    w.tested(&job);
+    w.tap(&job, Gate::PushPr, YES);
+    while let Some(order) = w.orders().pop() {
+        w.end(&order, Err("timeout"));
+        w.at_once();
+    }
+    w.write(job.thread_id, "/retry");
+    w.act();
+    assert!(w.said("Merge pull request 5"), "{:?}", w.posts().last());
+    w.write(job.thread_id, "/cancel");
+    assert!(w.orders().is_empty());
+}
+
+#[test]
+fn a_question_is_answered_while_the_pull_request_does_not_work() {
+    let mut w = World::new(FULL);
+    let job = w.job("Fix it");
+    w.tested(&job);
+    w.tap(&job, Gate::PushPr, YES);
+    while let Some(order) = w.orders().pop() {
+        w.end(&order, Err("no rights"));
+        w.at_once();
+    }
+    assert_eq!((w.load(job.id).state, w.load(job.id).stage), (JobState::Blocked, Stage::Pr));
+    w.write(job.thread_id, "Why?");
+    let prompt = w.works(Agent::Claude, Role::Lead, "Because of the rights.");
+    assert!(!prompt.contains("kind pr_text"), "{prompt}");
+    assert!(w.said("Because of the rights.") && !w.said("could not answer"));
+}
+
+#[test]
+fn accepted_findings_are_not_repaired_again() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.implemented(&job);
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &["ACCEPTED ONE"]));
+    w.works(Agent::Claude, Role::Lead, "Look there.");
+    w.works(Agent::Codex, Role::Implementer, "It is right as it is.");
+    let order = w.orders().remove(0);
+    w.end(&order, Ok(Done::Commit(Commit { head: sha(1), stat: String::new(), files: vec![] })));
+    w.tap(&job, Gate::Review, YES);
+    let order = w.orders().remove(0);
+    w.end(&order, Ok(Done::Checks(vec![check(&sha(1), "failed")])));
+    let prompt = w.turn(Agent::Claude, Role::Lead).1;
+    let (_, problem) = prompt.split_once("# What has to be repaired").unwrap();
+    assert!(problem.contains("the output") && !problem.contains("ACCEPTED ONE"), "{problem}");
+}
+
+#[test]
+fn a_question_to_an_agent_is_not_lost_when_the_plans_change() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.planned();
+    w.write(job.thread_id, "/pause");
+    w.write(job.thread_id, "@codex Is it safe?");
+    w.write(job.thread_id, "/mode quick");
+    w.write(job.thread_id, "/resume");
+    let prompt = w.works(Agent::Codex, Role::Advisor, "Yes, it is.");
+    assert!(prompt.contains("Is it safe?"));
+    assert!(w.said("Yes, it is."));
+}
+
+#[test]
+fn a_lead_that_comes_back_hears_what_happened_since() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.start();
+    let (start, _) = w.running.remove(0);
+    w.engine(|e| e.session_is(&start.key, "old-session"));
+    w.engine(|e| e.turn_ended(start.task, now_ms(), Ok(plan("ALPHA")), &[]));
+    w.works(Agent::Codex, Role::PlanReviewer, &review("plan:v1", &[]));
+    w.write(job.thread_id, "Is that right?");
+    w.start();
+    assert_eq!(w.running[0].1.session.as_deref(), Some("old-session"), "it goes on where it was");
+    w.works(Agent::Claude, Role::Lead, "Yes.");
+
+    w.write(job.thread_id, "/lead codex");
+    w.write(job.thread_id, "Use BRAVO");
+    w.works(Agent::Codex, Role::Lead, "I do.");
+    w.write(job.thread_id, "/lead claude");
+    w.write(job.thread_id, "Why this way?");
+    w.start();
+    let (_, prepared) = &w.running[0];
+    assert_eq!(prepared.session, None, "a session that knows nothing of it would get no hand-over");
+    assert!(prepared.preamble.contains("Use BRAVO") && prepared.preamble.contains("ALPHA"), "{}", prepared.preamble);
+}
+
+#[test]
+fn a_council_replaces_the_plan_that_is_being_made() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.write(job.thread_id, "Use the other table");
+    let (lead, prompt) = w.turn(Agent::Claude, Role::Lead);
+    assert!(prompt.contains("Use the other table"));
+    let effects = w.write(job.thread_id, "/mode council");
+    assert!(effects.contains(&Effect::StopTurn(lead)), "{effects:?}");
+    assert!(w.tool(lead, "list_agents", json!({})).is_err(), "its turn does not count any more");
+    w.finish(lead, Ok(plan("ALONE")));
+    assert!(!w.said("ALONE"));
+    let roles: Vec<Role> = w.start().iter().map(|t| t.role).collect();
+    assert_eq!(roles, [Role::Planner; 3]);
+    for (agent, name) in [(Agent::Claude, "ONE"), (Agent::Codex, "TWO"), (Agent::OpenCode, "THREE")] {
+        w.works(agent, Role::Planner, &plan(name));
+    }
+    for agent in [Agent::Claude, Agent::Codex, Agent::OpenCode] {
+        w.works(agent, Role::Critic, "Fine.");
+    }
+    let prompt = w.works(Agent::Claude, Role::Lead, &plan("TOGETHER"));
+    assert!(prompt.contains("# New messages") && prompt.contains("Use the other table"), "{prompt}");
+}
+
+#[test]
+fn a_weak_review_does_not_hide_its_findings() {
+    let mut w = World::with(LOCAL, |cfg| {
+        for (agent, settings) in &mut cfg.agents {
+            settings.enabled = *agent == Agent::Codex;
+        }
+        cfg.orchestration.max_plan_rounds = 1;
+    });
+    let job = w.job("Fix it");
+    w.works(Agent::Codex, Role::Lead, &plan("Do it"));
+    w.works(Agent::Codex, Role::PlanReviewer, &review("plan:v1", &["a race"]));
+    let question = w.posts().pop().unwrap();
+    assert!(question.contains("Codex wrote it") && question.contains("findings"), "{question}");
+    // Another round knows what the owner thinks of it.
+    let open = records::pending(&w.c, job.id).unwrap().remove(0);
+    w.write(job.thread_id, &format!("/reject {} The race is real", &open.id[..8]));
+    let prompt = w.works(Agent::Codex, Role::Lead, &plan("Do it"));
+    assert!(prompt.contains("The race is real"), "{prompt}");
+}
+
+#[test]
+fn nobody_writes_while_the_job_waits_for_the_owner() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.planned();
+    w.tap(&job, Gate::Plan, YES);
+    w.works(Agent::Codex, Role::Implementer, "Nothing to do.");
+    let order = w.orders().remove(0);
+    w.end(&order, Ok(Done::Commit(Commit { head: BASE.into(), stat: String::new(), files: vec![] })));
+    assert_eq!(w.load(job.id).state, JobState::Blocked);
+    w.write(job.thread_id, "Why?");
+    let (lead, _) = w.turn(Agent::Claude, Role::Lead);
+    let write = json!({ "target": "codex", "role": "implementer", "access": "write", "instructions": "Do it" });
+    let error = w.tool(lead, "delegate_task", write).unwrap_err();
+    assert!(error.contains("/retry"), "{error}");
+}
+
+#[test]
+fn a_job_without_turns_says_that_nobody_answers() {
+    let mut w = World::with(LOCAL, |cfg| cfg.orchestration.max_job_turns = 1);
+    let job = w.job("Fix it");
+    w.works(Agent::Claude, Role::Lead, &plan("Do it"));
+    assert!(w.start().is_empty());
+    for text in ["Why?", "@codex Why?"] {
+        w.write(job.thread_id, text);
+        assert!(w.posts().last().unwrap().contains("after /retry"), "{text}: {:?}", w.posts().last());
+    }
+    w.write(job.thread_id, "/retry");
+    let started: Vec<Role> = w.start().iter().map(|t| t.role).collect();
+    assert!(started.contains(&Role::Advisor), "{started:?}");
+}
+
+#[test]
+fn a_reply_goes_to_whoever_wrote_what_it_answers() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.planned();
+    let reply = |w: &mut World, to: Agent, text: &str| {
+        let quoted = Some((to, "[it says] The table is LOCKED".to_owned()));
+        let m = Inbound { reply_to: quoted, ..w.inbound(job.thread_id, text) };
+        w.engine(|e| e.message(&m));
+    };
+    reply(&mut w, Agent::Codex, "Are you sure?");
+    let prompt = w.works(Agent::Codex, Role::Advisor, "Yes.");
+    assert!(prompt.contains("Are you sure?") && prompt.contains("The table is LOCKED"), "{prompt}");
+    reply(&mut w, Agent::Claude, "And you?");
+    let prompt = w.works(Agent::Claude, Role::Lead, "Yes.");
+    assert!(prompt.contains("And you?") && prompt.contains("The table is LOCKED"), "{prompt}");
+    // A command and another name count more.
+    reply(&mut w, Agent::Codex, "@opencode What do you say?");
+    w.works(Agent::OpenCode, Role::Advisor, "Yes.");
+    reply(&mut w, Agent::Codex, "/pause");
+    assert_eq!(w.load(job.id).state, JobState::Paused);
+}

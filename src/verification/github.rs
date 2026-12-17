@@ -4,7 +4,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -14,7 +13,7 @@ use crate::agents::process::clean_env;
 use crate::config::{self, Config, MergeMethod, Project};
 use crate::domain::{clip, short};
 use crate::redact::redact;
-use crate::workspace::{self, REMOTE_ENV};
+use crate::workspace::{self, REMOTE_ENV, Server};
 
 const LIMIT: Duration = Duration::from_secs(120);
 const FIELDS: &str = "number,url,state,headRefOid,headRefName,baseRefName,mergeable,mergeStateStatus,reviewDecision,\
@@ -26,11 +25,8 @@ const YOURSELF: &str = "Solve that and merge it on GitHub yourself, then end thi
 /// One repository on GitHub, and the project it belongs to.
 #[derive(Debug, Clone)]
 pub struct GitHub {
-    program: PathBuf,
+    server: Server,
     repo: String,
-    /// The owner's checkout. The folders of jobs are written by agents.
-    project: PathBuf,
-    remote: String,
     base: String,
     method: MergeMethod,
     required: Vec<String>,
@@ -107,6 +103,8 @@ struct Status {
     context: Option<String>,
     state: Option<String>,
     details_url: Option<String>,
+    workflow_name: Option<String>,
+    started_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,16 +138,28 @@ impl Status {
             _ => Light::Broken,
         }
     }
+
+    /// Whether this is the same check, started again after `old`. One that
+    /// waits for its turn has no useful time yet.
+    fn replaces(&self, old: &Self) -> bool {
+        let is_same = (&self.name, &self.workflow_name) == (&old.name, &old.workflow_name);
+        // Times of GitHub are written so that they sort like text.
+        is_same && (self.light() == Light::Yellow || self.started_at > old.started_at)
+    }
 }
 
 impl GitHub {
     pub fn new(cfg: &Config, project: &Project) -> Result<Self> {
         let name = &cfg.integration.github_cli;
-        Ok(Self {
-            program: config::resolve_command(name).with_context(|| format!("{name} was not found"))?,
-            repo: project.github.clone().context("the project has no github = \"owner/name\"")?,
+        let server = Server {
             project: project.path.clone(),
             remote: project.remote.clone(),
+            host: host(),
+            gh: config::resolve_command(name).with_context(|| format!("{name} was not found"))?,
+        };
+        Ok(Self {
+            server,
+            repo: project.github.clone().context("the project has no github = \"owner/name\"")?,
             base: project.base_branch.clone(),
             method: project.merge_method,
             required: project.required_ci.clone(),
@@ -157,13 +167,51 @@ impl GitHub {
         })
     }
 
+    /// Make sure that the remote is the repository that the owner is asked
+    /// about, and no other place.
+    pub async fn check_remote(&self) -> Result<()> {
+        let Server { project, remote, host, .. } = &self.server;
+        for url in workspace::remote_urls(project, remote).await? {
+            ensure!(points_to(&url, host, &self.repo), "the remote {remote} is not {} on {host}", self.repo);
+        }
+        Ok(())
+    }
+
+    /// The commit new jobs start from: what is merged there, not what the owner
+    /// has on this computer.
+    pub async fn newest_base(&self) -> Result<String> {
+        self.check_remote().await?;
+        self.server.newest(&self.base).await
+    }
+
+    /// Whether the sign-in is good enough for the work. Changes nothing.
+    /// Returns what the account may do with the repository.
+    pub async fn check_access(&self) -> Result<String> {
+        self.check_remote().await?;
+        let view = self.run(&["repo", "view", &self.repo, "--json", "viewerPermission"], None).await?;
+        let view: Value = serde_json::from_str(&view).context("gh gave an answer this version cannot read")?;
+        let may = view["viewerPermission"].as_str().unwrap_or("nothing").to_owned();
+        ensure!(["ADMIN", "MAINTAIN", "WRITE"].contains(&may.as_str()), "you may only {may} {}", self.repo);
+        // Git signs in on its own, possibly as somebody else.
+        let base = self.newest_base().await?;
+        self.server.try_push(&base).await.context("git push would fail")?;
+        Ok(may)
+    }
+
     /// Push the commit and open a pull request for it, or find the one that is
     /// already there.
     pub async fn open(&self, branch: &str, sha: &str, title: &str, body: &str) -> Result<Pr> {
-        check_remote(&self.project, &self.remote, &self.repo).await?;
-        workspace::push(&self.project, &self.remote, branch, sha).await?;
+        self.check_remote().await?;
+        self.server.push(branch, sha).await?;
         let pr = match self.find(branch).await? {
-            Some(pr) => pr,
+            Some(pr) => {
+                // It was written for an earlier commit. Not worth stopping for.
+                let args = ["pr", "edit", &pr.number.to_string(), "--title", title, "--body-file", "-"];
+                if let Err(e) = self.gh(&args, Some(body)).await {
+                    tracing::warn!(pr = pr.number, error = format!("{e:#}"), "the pull request keeps its old text");
+                }
+                pr
+            }
             None => {
                 let args =
                     ["pr", "create", "--head", branch, "--base", &self.base, "--title", title, "--body-file", "-"];
@@ -250,9 +298,12 @@ impl GitHub {
                 short(sha)
             ));
         }
-        let checks: &[Status] = v.status_check_rollup.as_deref().unwrap_or_default();
+        let all: &[Status] = v.status_check_rollup.as_deref().unwrap_or_default();
+        // GitHub cancels a run when a newer one takes its place, and shows both.
+        let is_over = |old: &Status| old.light() == Light::Broken && all.iter().any(|new| new.replaces(old));
+        let checks: Vec<&Status> = all.iter().filter(|check| !is_over(check)).collect();
         let named = |light| {
-            let names: Vec<&str> = checks.iter().filter(|c| c.light() == light).map(Status::name).collect();
+            let names: Vec<&str> = checks.iter().filter(|c| c.light() == light).map(|c| c.name()).collect();
             (!names.is_empty()).then(|| names.join(", "))
         };
         if let Some(names) = named(Light::Red) {
@@ -270,7 +321,7 @@ impl GitHub {
             return Ci::Absent(format!("CI has not started: {}", missing.join(", ")));
         }
         // What was skipped is fine, but it is no evidence.
-        let has_run = |c: &&Status| c.state.is_some() || c.conclusion.as_deref() == Some("SUCCESS");
+        let has_run = |c: &&&Status| c.state.is_some() || c.conclusion.as_deref() == Some("SUCCESS");
         let skipped: Vec<&str> = self
             .required
             .iter()
@@ -301,7 +352,7 @@ impl GitHub {
             }
             (_, "BLOCKED") => Ci::Stuck(format!("the rules of the repository do not allow the merge yet: {url}")),
             ("MERGEABLE", "CLEAN" | "HAS_HOOKS") => {
-                let names: Vec<&str> = checks.iter().map(Status::name).collect();
+                let names: Vec<&str> = checks.iter().map(|c| c.name()).collect();
                 Ci::Passed(if names.is_empty() { "no CI configured".into() } else { names.join(", ") })
             }
             _ => Ci::Pending("GitHub is still working out whether it can be merged".into()),
@@ -333,13 +384,17 @@ impl GitHub {
         Err(merged.err().unwrap_or_else(|| anyhow::anyhow!("GitHub accepted the merge but does not show it yet")))
     }
 
+    /// A command about the repository, whatever folder it runs in.
     async fn gh(&self, args: &[&str], input: Option<&str>) -> Result<String> {
-        let mut command = Command::new(&self.program);
+        self.run(&[args, &["--repo", &self.repo]].concat(), input).await
+    }
+
+    async fn run(&self, args: &[&str], input: Option<&str>) -> Result<String> {
+        let mut command = Command::new(&self.server.gh);
         clean_env(&mut command, &REMOTE_ENV);
         command
             .args(args)
-            .args(["--repo", &self.repo])
-            .current_dir(&self.project)
+            .current_dir(&self.server.project)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .stdin(Stdio::piped())
@@ -363,16 +418,9 @@ impl GitHub {
     }
 }
 
-/// Make sure that a push to this remote reaches the repository that the owner
-/// is asked about, and no other place.
-pub async fn check_remote(dir: &Path, remote: &str, repo: &str) -> Result<()> {
-    // The same variable decides where `gh` works.
-    let host = std::env::var("GH_HOST").ok().filter(|host| !host.is_empty());
-    let host = host.as_deref().unwrap_or("github.com");
-    for url in workspace::remote_urls(dir, remote).await? {
-        ensure!(points_to(&url, host, repo), "the remote {remote} is not {repo} on {host}");
-    }
-    Ok(())
+/// The same variable decides where `gh` works.
+fn host() -> String {
+    std::env::var("GH_HOST").ok().filter(|host| !host.is_empty()).unwrap_or_else(|| "github.com".into())
 }
 
 /// The open pull request from our own repository. Somebody else may have one
@@ -414,10 +462,13 @@ mod tests {
 
     fn github(required: &[&str]) -> GitHub {
         GitHub {
-            program: "/bin/false".into(),
+            server: Server {
+                project: "/".into(),
+                remote: "origin".into(),
+                host: "github.com".into(),
+                gh: "/bin/false".into(),
+            },
             repo: "o/r".into(),
-            project: "/".into(),
-            remote: "origin".into(),
             base: "main".into(),
             method: MergeMethod::Squash,
             required: required.iter().map(ToString::to_string).collect(),
@@ -481,6 +532,26 @@ mod tests {
         assert!(matches!(judge(&[], json!({ "headRefOid": "bbb" })), Ci::Foreign(_)));
         let merged = json!({ "state": "MERGED", "mergeCommit": { "oid": "ccc" } });
         assert_eq!(judge(&[], merged), Ci::Merged("ccc".into()));
+    }
+
+    #[test]
+    fn a_run_that_a_newer_one_replaced_does_not_count() {
+        let run = |workflow: &str, minute: u8, status: &str, conclusion: &str| {
+            let started = format!("2026-12-17T10:{minute:02}:00Z");
+            json!({ "name": "test", "workflowName": workflow, "startedAt": started, "status": status, "conclusion": conclusion })
+        };
+        let judge = |runs: &[Value]| judge(&["test"], json!({ "statusCheckRollup": runs }));
+        let cancelled = run("ci", 1, "COMPLETED", "CANCELLED");
+        assert!(matches!(judge(&[cancelled.clone(), run("ci", 2, "COMPLETED", "SUCCESS")]), Ci::Passed(_)));
+        assert!(matches!(judge(&[run("ci", 2, "COMPLETED", "SUCCESS"), cancelled.clone()]), Ci::Passed(_)));
+        let mut waiting = run("ci", 0, "QUEUED", "");
+        waiting["startedAt"] = json!("0001-01-01T00:00:00Z");
+        assert!(matches!(judge(&[cancelled.clone(), waiting]), Ci::Pending(_)));
+        for other in [run("ci", 0, "COMPLETED", "SUCCESS"), run("other", 2, "COMPLETED", "SUCCESS")] {
+            assert!(matches!(judge(&[cancelled.clone(), other]), Ci::Stuck(_)), "not a newer run of it");
+        }
+        let failed = run("ci", 1, "COMPLETED", "FAILURE");
+        assert!(matches!(judge(&[failed, run("ci", 2, "COMPLETED", "SUCCESS")]), Ci::Failed(_)), "red stays red");
     }
 
     #[test]

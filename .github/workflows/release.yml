@@ -1,0 +1,93 @@
+# A tag such as v0.2.0 becomes a release. A change of the packaging runs the
+# same steps without publishing. How to make a release is in AGENTS.md.
+name: release
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths: &packaging
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/package.sh
+      - rust-toolchain.toml
+  pull_request:
+    paths: *packaging
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each one is built and tried on its own kind of machine. The programs
+        # for Linux are static, so they run on every distribution.
+        include:
+          - { os: ubuntu-26.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-26.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-26, target: aarch64-apple-darwin }
+          - { os: macos-26-intel, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag has to be the version of the program
+        if: github.ref_type == 'tag'
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: scripts/package.sh ${{ matrix.target }}
+      - name: Install what was packed
+        env:
+          CLAWMESH_DOWNLOAD_URL: file://${{ github.workspace }}/target/dist
+        run: |
+          (cd target/dist && shasum -a 256 *.tar.gz > SHA256SUMS)
+          sh scripts/install.sh
+          rm target/dist/SHA256SUMS
+          test "$(~/.local/bin/clawmesh --version)" = "clawmesh $(scripts/package.sh --version)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: target/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      # For the signed statement which commit and workflow a file comes from.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums, and the part of the changelog about this version
+        run: |
+          cp scripts/install.sh dist/
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          awk -v head="## ${GITHUB_REF_NAME#v}" '/^## /{on = ($0 == head || index($0, head " ") == 1); next} on' \
+            CHANGELOG.md > notes.md
+          grep -q . notes.md
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ClawMesh ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*

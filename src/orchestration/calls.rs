@@ -8,8 +8,9 @@ use std::fmt::Write;
 
 use super::{Engine, gates::Want, prompts};
 use crate::domain::evidence::Report;
-use crate::domain::{Access, Agent, Gate, Role, Stage, TaskId, TaskState, clip, hash};
+use crate::domain::{Access, Agent, Gate, JobState, Role, Stage, TaskId, TaskState, clip, hash};
 use crate::messaging::tools::{Call, Delegate, Note, Question, Transition};
+use crate::policy;
 use crate::skills::{Skill, Source};
 use crate::storage::jobs::{self, Job};
 use crate::storage::records::{self, PinnedSkill};
@@ -100,6 +101,9 @@ impl Engine<'_> {
         if d.access == Access::Write {
             if task.role != Role::Lead {
                 return refuse("only the lead can let somebody change files");
+            }
+            if matches!(job.state, JobState::Blocked | JobState::WaitingApproval) {
+                return refuse("the job stands still; only the owner can let it go on, with /retry or an answer");
             }
             let facts = self.facts(job)?;
             if !matches!(job.stage, Stage::Implement | Stage::Repair) || !facts.plan_approved {
@@ -229,6 +233,11 @@ impl Engine<'_> {
             });
             return Ok(Err(format!("{expected}, not {}", report.kind())));
         }
+        if matches!(report, Report::Plan(_) | Report::PrText(_))
+            && let Some(why) = policy::unreadable(&render_report(report))
+        {
+            return Ok(Err(why));
+        }
         if let Report::Review(review) = report
             && review.reviewed != task.revision
         {
@@ -263,7 +272,7 @@ impl Engine<'_> {
             return Ok(Err("reason must have between 1 and 8000 characters".into()));
         }
         job.replan = Some(prompts::data(task.agent.as_str(), reason));
-        if job.state == crate::domain::JobState::WaitingApproval {
+        if job.state == JobState::WaitingApproval {
             self.unblock(job);
         }
         self.save(job)?;

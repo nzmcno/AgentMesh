@@ -200,6 +200,11 @@ impl Coordinator {
                         cancel.cancel();
                     }
                 }
+                Effect::StopTurn(task) => {
+                    for turn in self.turns.values().filter(|t| t.task == task) {
+                        turn.cancel.cancel();
+                    }
+                }
                 Effect::Close(job) => self.supervisor.close_job(job),
                 Effect::Permission { id, allow } => {
                     if let Some((_, reply)) = self.permissions.remove(&id) {
@@ -252,7 +257,10 @@ impl Coordinator {
             }
             ok => ok,
         };
-        let _ = ack.send(());
+        // Otherwise Telegram has to send it again.
+        if result.is_ok() {
+            let _ = ack.send(());
+        }
         result
     }
 
@@ -577,6 +585,7 @@ mod tests {
             message_id: 10,
             forwarded: false,
             topic_name: None,
+            reply_to: None,
             text: "What is this?".into(),
         };
         coordinator.engine(move |e| e.message(&ask)).await.unwrap();

@@ -23,13 +23,15 @@ use std::sync::Arc;
 use self::actions::Action;
 use crate::agents::health::Health;
 use crate::config::{Config, Project};
-use crate::domain::{Access, ActionId, Agent, Gate, GateState, JobId, JobState, Role, TaskId, TaskState, clip, new_id};
+use crate::domain::{
+    Access, ActionId, ActionState, Agent, Gate, GateState, JobId, JobState, Role, TaskId, TaskState, clip, new_id,
+};
 use crate::policy;
 use crate::skills::Shelf;
 use crate::storage::jobs::{self, Job, Topic};
 use crate::storage::outbox::{self, Button, Kind, NewPost, To};
 use crate::storage::records;
-use crate::storage::tasks::{self, NewMessage, Task};
+use crate::storage::tasks::{self, NewMessage, Origin, Task};
 
 static NO_SKILLS: Shelf = Shelf::empty();
 
@@ -58,6 +60,8 @@ pub struct Inbound {
     pub forwarded: bool,
     /// Name of the topic as our bot created it, if the message still says so.
     pub topic_name: Option<String>,
+    /// The agent whose words this replies to, and these words.
+    pub reply_to: Option<(Agent, String)>,
     pub text: String,
 }
 
@@ -96,6 +100,8 @@ pub enum Direct {
 pub enum Effect {
     /// Stop everything that runs for this job.
     Stop(JobId),
+    /// Stop the turn of this task, whose result is not wanted any more.
+    StopTurn(TaskId),
     /// Its idle agent processes are not needed any more.
     Close(JobId),
     /// An agent may, or may not, do what it asked for.
@@ -289,10 +295,21 @@ impl<'a> Engine<'a> {
     }
 
     /// Nothing that was planned for the job is started any more. What runs is
-    /// left to end, and so is a writer whose files are not committed yet.
+    /// left to end, and so is a writer whose files are not committed yet. An
+    /// agent that the owner has asked something still answers; the lead reads
+    /// its messages in its next turn anyway.
     fn drop_planned(&self, job: &Job, state: TaskState) -> Result<()> {
         let open = tasks::open(self.c, job.id)?;
-        let stays = |t: &Task| t.state == TaskState::Running || (t.access == Access::Write && t.turns > 0);
+        let mut asked = vec![];
+        for task in open.iter().filter(|t| t.access == Access::ReadOnly) {
+            let (origin, role) = self.first_of(task)?;
+            if origin == Origin::Owner && role != Role::Lead {
+                asked.push(task.id);
+            }
+        }
+        let stays = |t: &Task| {
+            t.state == TaskState::Running || (t.access == Access::Write && t.turns > 0) || asked.contains(&t.id)
+        };
         for task in open.iter().filter(|t| !stays(t)) {
             tasks::set_state(self.c, task.id, state, None)?;
             if let Some(parent) = open.iter().find(|t| Some(t.id) == task.parent && stays(t)) {
@@ -315,14 +332,26 @@ impl<'a> Engine<'a> {
                 tasks::set_state(self.c, task.id, state, None)?;
             }
         }
-        let open = records::open_actions(self.c, job.id)?;
-        let is_open = open.iter().filter(|a| !a.running).any(|a| match serde_json::from_str(&a.target) {
-            Ok(Action::LookUp) => true,
-            Ok(action) => action.publishes() && a.attempts > 0,
-            Err(_) => false,
-        });
+        let is_unclear = self.has_unclear_end(job)?;
         records::drop_queued_actions(self.c, job.id)?;
-        if is_open { self.intend(job, &Action::LookUp, 0) } else { Ok(()) }
+        if is_unclear { self.intend(job, &Action::LookUp, 0) } else { Ok(()) }
+    }
+
+    /// Whether something was pushed or merged, perhaps, and GitHub has told
+    /// nothing since. What runs right now is asked when it is over.
+    fn has_unclear_end(&self, job: &Job) -> Result<bool> {
+        for row in records::actions_of(self.c, job.id)?.iter().rev() {
+            let Ok(action) = serde_json::from_str::<Action>(&row.target) else { continue };
+            match (row.state, action) {
+                (ActionState::Queued, Action::LookUp) => return Ok(true),
+                (ActionState::Queued | ActionState::Failed, a) if a.publishes() && row.attempts > 0 => {
+                    return Ok(a != Action::LookUp);
+                }
+                (ActionState::Done, a) if a.is_remote() => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Nothing but talking happens until the owner has decided. A paused job

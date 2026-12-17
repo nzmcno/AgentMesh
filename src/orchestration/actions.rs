@@ -14,7 +14,8 @@ use crate::config::{Config, Project};
 use crate::domain::evidence::{Plan, Report};
 use crate::domain::workflow;
 use crate::domain::{
-    Access, ActionId, Completion, Gate, JobId, JobState, Stage, TaskId, TaskState, clip, new_id, now_ms, short,
+    Access, ActionId, ActionState, Completion, Gate, JobId, JobState, Stage, TaskId, TaskState, clip, new_id, now_ms,
+    short,
 };
 use crate::policy;
 use crate::storage::jobs::{self, Job};
@@ -91,7 +92,7 @@ impl Action {
         matches!(self, Action::Checks { .. } | Action::OpenPr { .. } | Action::PollCi { .. } | Action::Merge { .. })
     }
 
-    fn is_remote(&self) -> bool {
+    pub fn is_remote(&self) -> bool {
         matches!(self, Action::PollCi { .. }) || self.publishes()
     }
 
@@ -175,7 +176,7 @@ impl Order {
         let project = || self.project.as_ref().context("the project is not configured any more");
         let github = || GitHub::new(cfg, project()?);
         Ok(match &self.action {
-            Action::Workspace => self.make_folders().await?,
+            Action::Workspace => self.make_folders(cfg).await?,
             Action::View { sha } => {
                 workspace::show(&project()?.path, &self.folders.view, sha).await?;
                 Done::View
@@ -221,13 +222,16 @@ impl Order {
         })
     }
 
-    async fn make_folders(&self) -> Result<Done> {
+    async fn make_folders(&self, cfg: &Config) -> Result<Done> {
         let Some(project) = &self.project else {
             tokio::fs::create_dir_all(&self.folders.scratch).await?;
             return Ok(Done::Workspace(None));
         };
         let base = match self.base.as_str() {
-            "" => workspace::base_commit(&project.path, &project.base_branch).await?,
+            "" if project.completion == Completion::LocalOnly => {
+                workspace::base_commit(&project.path, &project.base_branch).await?
+            }
+            "" => GitHub::new(cfg, project)?.newest_base().await?,
             known => known.to_owned(),
         };
         workspace::create(&project.path, &self.folders.work, &self.branch, &base).await?;
@@ -255,7 +259,7 @@ impl Engine<'_> {
 
     /// Withdraw steps of the workflow that have not started.
     pub(super) fn drop_actions(&self, job: &Job) -> Result<()> {
-        for row in records::open_actions(self.c, job.id)?.iter().filter(|row| !row.running) {
+        for row in records::open_actions(self.c, job.id)?.iter().filter(|row| row.state == ActionState::Queued) {
             // One that nobody can read would stop the job forever.
             if serde_json::from_str::<Action>(&row.target).map_or(true, |action| action.is_step()) {
                 records::action_ended(self.c, row.id, false, "withdrawn")?;

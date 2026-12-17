@@ -12,9 +12,9 @@ use crate::domain::{
 use crate::policy::{self, NO, YES};
 use crate::skills::{Found, Skill, Source};
 use crate::storage::jobs::{self, Job, NewJob, Topic};
-use crate::storage::outbox::{self, Kind, NewPost, To};
+use crate::storage::outbox::{self, Kind, NewPost, Post, To};
 use crate::storage::records;
-use crate::storage::tasks::{self, NewTask, Origin};
+use crate::storage::tasks::{self, NewTask, Origin, Task};
 use crate::storage::{self, LocalInput};
 
 /// The choice that stands for no project.
@@ -127,6 +127,7 @@ impl Engine<'_> {
             message_id: 0,
             forwarded: false,
             topic_name: None,
+            reply_to: None,
             text: input.text.clone(),
         };
         let to = if job.is_some() { To::Job } else { To::General };
@@ -337,12 +338,14 @@ impl Engine<'_> {
         job.topic = Topic::Open;
         self.close_gates(job, &[Gate::Topic])?;
         let is_new = job.work_dir.is_none() && !job.state.is_final();
+        // Whatever kept it from beginning, it can be tried again now.
         match job.state {
-            JobState::CreatingTopic => job.state = JobState::Queued,
-            JobState::Paused if job.resume_state == Some(JobState::CreatingTopic) => {
-                job.resume_state = Some(JobState::Queued);
-            }
+            JobState::CreatingTopic | JobState::Blocked if is_new => job.state = JobState::Queued,
+            JobState::Paused if is_new => job.resume_state = Some(JobState::Queued),
             _ => {}
+        }
+        if is_new {
+            job.reason = None;
         }
         self.save(job)?;
         outbox::release(self.c, job.id)?;
@@ -409,9 +412,38 @@ impl Engine<'_> {
         let mut job = jobs::load(self.c, id)?;
         let text = format!(
             "Telegram did not create its topic: {why}. The group needs topics, and the bot the right to manage them. \
-             Then use /retry {id}"
+             Then use /retry {id}, or write /bind {id} in a topic of your choice"
         );
-        self.block(&mut job, &text)
+        self.stays_without_topic(&mut job, &text)
+    }
+
+    /// Only a new job is blocked. Another one just stands still and goes on
+    /// where it was as soon as it has a topic.
+    pub(super) fn stays_without_topic(&mut self, job: &mut Job, why: &str) -> Result<()> {
+        if job.thread_id.is_some() || job.state.is_final() {
+            return Ok(());
+        }
+        if job.work_dir.is_none() {
+            return self.block(job, why);
+        }
+        job.topic = Topic::Lost;
+        self.save(job)?;
+        self.say(job, why)
+    }
+
+    /// Telegram did not take a post because its topic is not there.
+    pub fn no_topic(&mut self, id: JobId, post: &Post, why: &str) -> Result<()> {
+        let job = jobs::load(self.c, id)?;
+        if post.kind != Kind::Message {
+            outbox::refused(self.c, post.id, why)?;
+            if job.state.is_final() {
+                return Ok(()); // it was to be closed, so this is as good
+            }
+        } else if job.thread_id.is_some_and(|now| post.thread_id != Some(now)) {
+            // It was on its way to the topic that the job had before.
+            return outbox::later(self.c, post.id, now_ms(), why);
+        }
+        self.topic_lost(id, post.id, why)
     }
 
     /// The topic was deleted, or the bot may not write there any more.
@@ -474,6 +506,15 @@ impl Engine<'_> {
             let answer = self.ask_agent(job, agent, &words)?;
             return self.answer(m, Some(job), &answer);
         }
+        // Without the words it refers to, an answer says little.
+        let quoted = m.reply_to.as_ref().map(|(agent, said)| {
+            let said = prompts::data(agent.as_str(), &clip(said, 1_500));
+            (*agent, format!("{text}\n\nThis is a reply to:\n{said}"))
+        });
+        if let Some((agent, words)) = quoted.as_ref().filter(|(agent, _)| Some(*agent) != job.lead) {
+            let answer = self.ask_agent(job, *agent, words)?;
+            return self.answer(m, Some(job), &answer);
+        }
         if self.wish(job, text)? {
             return Ok(());
         }
@@ -492,7 +533,7 @@ impl Engine<'_> {
             let task = tasks::load(self.c, crate::domain::TaskId(task))?;
             return if task.state == TaskState::Waiting { self.wake_if_free(&task) } else { self.heed(job) };
         }
-        self.pass_on(job, text)
+        self.pass_on(job, quoted.as_ref().map_or(text, |(_, words)| words))
     }
 
     fn pass_on(&mut self, job: &mut Job, text: &str) -> Result<()> {
@@ -500,7 +541,13 @@ impl Engine<'_> {
         if job.state == JobState::Paused {
             return self.say(job, "This job is paused. The lead reads your message after /resume.");
         }
-        self.heed(job)
+        self.heed(job)?;
+        if job.turns >= job.turn_limit {
+            let used = job.turn_limit;
+            return self
+                .say(job, &format!("This job has used its {used} agent turns. The lead reads it after /retry."));
+        }
+        Ok(())
     }
 
     /// A question for one agent, next to the course of the job.
@@ -536,7 +583,13 @@ impl Engine<'_> {
             needs: &[],
         };
         tasks::create(self.c, &new)?;
-        Ok(if job.state == JobState::Paused { "It answers after /resume.".into() } else { String::new() })
+        Ok(if job.state == JobState::Paused {
+            "It answers after /resume.".into()
+        } else if job.turns >= job.turn_limit {
+            format!("This job has used its {} agent turns. It answers after /retry.", job.turn_limit)
+        } else {
+            String::new()
+        })
     }
 
     fn ask_to_reopen(&mut self, job: &Job, text: &str) -> Result<()> {
@@ -778,6 +831,16 @@ impl Engine<'_> {
         let same_kind = (mode == Mode::Research) == (job.mode == Mode::Research);
         (job.mode, job.completion) = (mode, completion);
         self.close_gates(job, &[Gate::Plan, Gate::Review])?;
+        if !same_kind || mode == Mode::Council {
+            // What the lead is making is not what is wanted now. Its next turn
+            // gets what this one has read.
+            let is_plan = |t: &Task| t.role == Role::Lead && t.origin == Origin::Workflow && t.stage == Stage::Plan;
+            for task in tasks::open(self.c, job.id)?.iter().filter(|t| t.state == TaskState::Running && is_plan(t)) {
+                tasks::set_state(self.c, task.id, TaskState::Stale, None)?;
+                tasks::unread_again(self.c, task.id, 0)?;
+                self.effects.push(Effect::StopTurn(task.id));
+            }
+        }
         self.drop_planned(job, TaskState::Stale)?;
         job.stage = Stage::Plan;
         if !same_kind || mode == Mode::Council {

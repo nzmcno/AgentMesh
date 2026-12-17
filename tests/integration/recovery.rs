@@ -109,6 +109,65 @@ fn an_update_that_comes_twice_counts_once() {
 }
 
 #[test]
+fn an_update_that_cannot_be_stored_is_not_forgotten() {
+    let mesh = Mesh::start();
+    let full = "CREATE TRIGGER full BEFORE INSERT ON ingress BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    mesh.db().execute_batch(full).unwrap();
+    mesh.say(None, "Write fix.txt");
+    wait("the failure", || mesh.log().contains("was not stored").then_some(()));
+    assert!(mesh.telegram.topics().is_empty());
+    mesh.db().execute_batch("DROP TRIGGER full").unwrap();
+    let thread = wait("a topic", || mesh.telegram.topics().first().map(|(id, _)| *id));
+    mesh.post_in(Some(thread), "Approve plan:v1?");
+    assert_eq!(mesh.telegram.topics().len(), 1);
+}
+
+/// After a week without any update, Telegram goes on counting from anywhere.
+#[test]
+fn update_numbers_may_start_again_lower() {
+    let mut mesh = Mesh::start();
+    let job = mesh.job("Write fix.txt");
+    mesh.post_in(Some(job.thread), "Approve plan:v1?");
+    mesh.stop();
+    let m = message(mesh.telegram.next_id(), user(OWNER), None, "Write another one");
+    mesh.telegram.repeat(3, "message", m);
+    mesh.launch();
+    wait("the second topic", || (mesh.telegram.topics().len() == 2).then_some(()));
+}
+
+/// With an older copy of the database, or a new one, the folders and branches
+/// of later jobs are still there.
+#[test]
+fn a_number_is_not_used_again_after_a_backup_was_put_back() {
+    let mut mesh = Mesh::start();
+    let first = mesh.job("Write fix.txt");
+    mesh.post_in(Some(first.thread), "Approve plan:v1?");
+    mesh.stop();
+    for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
+        let _ = std::fs::remove_file(mesh.path("data").join(name));
+    }
+    mesh.git("demo", &["update-ref", "refs/remotes/origin/job/J-00004", "main"]);
+    mesh.launch();
+    mesh.job("Write fix.txt");
+    assert_eq!(mesh.telegram.topics()[1].1, "J-00005 | Write fix.txt");
+}
+
+#[test]
+fn a_stop_does_not_wait_for_the_rest_of_a_long_message() {
+    let mut mesh = Mesh::start();
+    // Telegram counts each of these signs as two.
+    let long = format!("Because {}", "🙂🙂🙂 ".repeat(1_000));
+    mesh.rules("claude", json!([{ "when": "The owner has written to you", "do": [{ "say": long }] }]));
+    let job = mesh.job("Write fix.txt");
+    mesh.telegram.fail_next("sendMessage (2)", Failure::RetryAfter(60));
+    mesh.say(Some(job.thread), "Why?");
+    mesh.post_in(Some(job.thread), "Because 🙂");
+    std::thread::sleep(Duration::from_millis(300));
+    let took = mesh.stop();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+#[test]
 fn posts_survive_rate_limits_and_refusals() {
     let mesh = Mesh::start();
     mesh.telegram.fail_next("sendMessage", Failure::RetryAfter(1));

@@ -316,6 +316,17 @@ text_enum!(GateState {
     Superseded = "superseded",
 });
 
+text_enum!(
+    /// How far something is that is done outside the database.
+    ActionState {
+        Queued = "queued",
+        Running = "running",
+        Done = "done",
+        /// It did not work, or was withdrawn.
+        Failed = "failed",
+    }
+);
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, millis)
 }

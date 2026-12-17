@@ -40,27 +40,33 @@ any other error, and one refused request ended the whole turn of OpenCode.
 |---|---|---|
 | A task in General | One job with one topic, and no agent before both are stored | `a_message_becomes_a_merged_pull_request`, `a_job_without_a_topic_waits_until_it_has_another_one` |
 | Telegram sends an update twice | It counts once | `an_update_that_comes_twice_counts_once` |
+| An update cannot be stored, or the numbers begin again | It is not lost | `an_update_that_cannot_be_stored_is_not_forgotten`, `update_numbers_may_start_again_lower`, `a_commit_survives_a_power_cut` |
+| A job follows on a merge | It starts from what is on GitHub, and no branch of yours moves | `the_next_job_starts_from_what_was_merged` |
+| You reply to an agent | It goes to the one who wrote that | `a_reply_goes_to_whoever_wrote_what_it_answers`, `a_reply_names_the_agent_only_if_our_bot_wrote_it` |
 | Two jobs at a time | Neither hears of the other | `two_jobs_run_next_to_each_other_and_stay_apart`, `jobs_do_not_hear_each_other` |
 | `/new` in the topic of a job | Another job and topic, the old one stays as it is | `new_inside_a_job_starts_another_one` |
 | Claude is missing or at its limit | The next agent of the list leads | `the_next_agent_leads_when_one_is_missing_or_at_its_limit` |
 | No agent is there | The job waits and says why | `without_any_agent_the_job_waits_and_says_why` |
-| The lead changes or drops out | The next one gets everything that is stored | `another_lead_takes_over_with_all_that_is_known` |
+| The lead changes or drops out | The next one gets everything that is stored | `another_lead_takes_over_with_all_that_is_known`, `a_lead_that_comes_back_hears_what_happened_since` |
 | A writer is interrupted | You decide what happens to its changes | `an_interrupted_writer_is_not_repeated_without_asking`, `the_programs_end_with_a_service_that_was_killed_and_the_job_goes_on` |
 | A stranger writes or presses a button | Nothing happens | `strangers_have_no_effect` |
 | One agent asks another | The question and the answer arrive, and are stored | `agents_ask_each_other_and_the_topic_stays_readable` |
 | An agent reaches for another job | Refused | `jobs_do_not_hear_each_other`, `the_secret_decides_who_is_calling` |
 | A skill or a file gives orders | It stays text and permits nothing | `a_skill_of_the_project_counts_only_after_the_owner_has_seen_it`, `what_agents_write_is_data_wherever_it_comes_back`, `settings_that_an_agent_made_are_never_used` |
 | Two want to write | One waits | `only_one_agent_writes_at_a_time` |
+| The job waits for you | Nobody writes meanwhile | `nobody_writes_while_the_job_waits_for_the_owner` |
+| You ask an agent and then change the mode | The answer still comes | `a_question_to_an_agent_is_not_lost_when_the_plans_change`, `a_council_replaces_the_plan_that_is_being_made` |
 | You reject a plan | Nobody carries it out | `a_rejected_plan_is_made_again_and_never_implemented` |
-| A review finds something serious | It is repaired and reviewed again | `findings_are_repaired_and_the_new_commit_is_reviewed_again` |
+| A review finds something serious | It is repaired and reviewed again | `findings_are_repaired_and_the_new_commit_is_reviewed_again`, `a_weak_review_does_not_hide_its_findings`, `accepted_findings_are_not_repaired_again` |
 | A check fails | No push, and a limited number of repairs | `a_failing_check_is_repaired_before_anything_is_pushed`, `the_same_failure_twice_stops_the_job` |
 | The commit changes after its review | Review, checks and approval are needed again | `a_review_of_another_version_does_not_count`, `red_ci_is_repaired_and_needs_a_new_approval_to_push` |
-| CI is red, or does not come | No merge | `red_ci_never_leads_to_a_merge`, `ci_that_never_starts_stops_the_job`, `only_a_green_pull_request_with_this_commit_passes` |
+| CI is red, or does not come | No merge | `red_ci_never_leads_to_a_merge`, `ci_that_never_starts_stops_the_job`, `only_a_green_pull_request_with_this_commit_passes`, `a_run_that_a_newer_one_replaced_does_not_count` |
 | An approval is for an old commit | It does not count | `an_approval_is_only_for_the_commit_it_was_asked_about`, `an_old_approval_does_not_merge` |
-| Nobody knows whether the merge worked | GitHub is asked before anything else | `a_merge_whose_answer_got_lost_is_looked_up` |
-| The topic is gone, Telegram is slow | Nothing is lost, and the job gets another topic | `a_deleted_topic_keeps_the_job_until_there_is_another_one`, `posts_survive_rate_limits_and_refusals` |
+| Nobody knows whether the merge worked | GitHub is asked before anything else | `a_merge_whose_answer_got_lost_is_looked_up`, `a_merge_that_was_given_up_is_looked_up_when_the_job_is_cancelled` |
+| The topic is gone, Telegram is slow | Nothing is lost, and the job gets another topic | `a_deleted_topic_keeps_the_job_until_there_is_another_one`, `a_topic_of_the_owners_choice_lets_the_job_go_on`, `posts_survive_rate_limits_and_refusals` |
 | Cancel | The agent and everything it started end, the work is kept | `cancel_ends_the_turn_and_everything_the_agent_started`, `what_a_cancelled_writer_left_is_not_built_on_silently` |
 | The service dies at any moment | The job comes to its end, and nothing happens twice | `a_job_survives_a_crash_at_any_moment`, `every_job_can_go_on_and_reach_its_end` |
+| An older copy of the database is put back | No number is used twice | `a_number_is_not_used_again_after_a_backup_was_put_back` |
 | An agent knows no skills | They are part of what it is told | `a_skill_of_the_project_counts_only_after_the_owner_has_seen_it` |
 | The end of a job | Commit, reviews, checks and what is left to worry about | `a_message_becomes_a_merged_pull_request` |
 

@@ -23,6 +23,23 @@ pub enum Verdict {
     Ask,
 }
 
+/// Longest text to decide about, in the units in which Telegram counts. It has
+/// to fit into the messages that one post may have, see `telegram::send`.
+pub const MAX_SHOWN: usize = 12_000;
+
+/// The same for a text that the owner decides about, as they would see it.
+pub fn unreadable(text: &str) -> Option<String> {
+    let shown = visible(text);
+    let length = shown.encode_utf16().count();
+    if length > MAX_SHOWN {
+        Some(format!("the owner has to read all of it and would see {length} characters, so at most {MAX_SHOWN}"))
+    } else if redact(&shown) != shown {
+        Some("it contains what looks like a credential, which is never shown to the owner".into())
+    } else {
+        None
+    }
+}
+
 /// Why the owner cannot be asked about a request: they would not see all of it.
 pub fn unshowable(summary: &str) -> Option<&'static str> {
     if summary.chars().count() > MAX_REQUEST {
@@ -39,9 +56,11 @@ pub fn unshowable(summary: &str) -> Option<&'static str> {
 pub fn visible(text: &str) -> String {
     let is_hidden = |c: char| match c {
         '\n' | '\t' => false,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{ad}' | '\u{61c}' | '\u{180b}'..='\u{180f}' | '\u{feff}' => true,
         '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
-        '\u{e0000}'..='\u{e007f}' => true,
+        '\u{e0000}'..='\u{e0fff}' => true,
+        // Letters that show as nothing.
+        '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => true,
         _ => c.is_control(),
     };
     let mut out = String::with_capacity(text.len());
@@ -183,6 +202,17 @@ mod tests {
     fn nothing_hides_in_what_the_owner_reads() {
         assert_eq!(visible("cargo test\n\tüöä 🔐"), "cargo test\n\tüöä 🔐");
         assert_eq!(visible("rm \u{202e}x\u{200b}\r"), "rm \\u{202e}x\\u{200b}\\u{d}");
+    }
+
+    #[test]
+    fn a_text_to_decide_about_is_readable_to_the_end() {
+        assert_eq!(unreadable(&"x".repeat(MAX_SHOWN)), None);
+        assert!(unreadable(&"x".repeat(MAX_SHOWN + 1)).unwrap().contains("at most"));
+        // Two units each, or spelled out as eight characters.
+        assert!(unreadable(&"😀".repeat(MAX_SHOWN / 2 + 1)).is_some());
+        assert!(unreadable(&"\u{200b}".repeat(MAX_SHOWN / 7)).is_some());
+        let header = format!("It begins with -----BEGIN RSA PRIVATE {}-----", "KEY");
+        assert!(unreadable(&header).unwrap().contains("credential"));
     }
 
     #[test]

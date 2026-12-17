@@ -339,7 +339,11 @@ impl Agent {
             "initialize" => Ok(json!({
                 "protocolVersion": self.options.get("version").unwrap_or(&json!(1)),
                 "agentInfo": { "name": "fake", "version": self.options.get("release").unwrap_or(&json!("9.0")) },
-                "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "resume": {} } },
+                // With `replay`, it can only continue by telling everything again.
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": if self.options["replay"].is_null() { json!({ "resume": {} }) } else { json!({}) },
+                },
             })),
             "account/read" => {
                 let kind = self.options["account"].as_str().unwrap_or("chatgpt");
@@ -355,6 +359,9 @@ impl Agent {
             "session/resume" | "session/load" if self.resume(&params["sessionId"]) => {
                 self.log("setting_sources", params["_meta"]["claudeCode"]["options"]["settingSources"].clone());
                 self.offer(&params["mcpServers"][0]);
+                for _ in 0..self.options["replay"].as_u64().unwrap_or(0) {
+                    self.say(params["sessionId"].as_str().unwrap(), "An old word. ");
+                }
                 Ok(self.modes())
             }
             "session/resume" | "session/load" => Err(json!({ "code": -32002, "message": "Resource not found" })),

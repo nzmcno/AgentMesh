@@ -53,6 +53,50 @@ fn a_message_becomes_a_merged_pull_request() {
 }
 
 #[test]
+fn the_next_job_starts_from_what_was_merged() {
+    let mesh = Mesh::start();
+    let first = mesh.job("Write fix.txt");
+    mesh.answer(first, "Approve plan:v1?", "Approve");
+    mesh.answer(first, "Push ", "Push");
+    mesh.answer(first, "Merge pull request 5", "Approve");
+    mesh.post_in(Some(first.thread), "Merged as");
+    let second = mesh.job("Look at fix.txt");
+    mesh.post_in(Some(second.thread), "Approve plan:v1?");
+    assert_eq!(mesh.git("data/work/J-00002/work", &["show", "HEAD:fix.txt"]), "fixed");
+    // Nothing that belongs to the owner moved.
+    assert_eq!(mesh.git("demo", &["log", "--format=%s", "main"]), "first");
+    assert_eq!(mesh.git("demo", &["for-each-ref", "refs/remotes/origin/main", "refs/tags"]), "");
+    assert!(!mesh.path("demo/.git/FETCH_HEAD").exists());
+}
+
+#[test]
+fn the_text_of_a_pull_request_follows_a_repair() {
+    let mesh = Mesh::with(Setup::default(), |mesh| mesh.options("github", json!({ "checks": "red" })));
+    mesh.rules(
+        "codex",
+        json!([{ "when": "Repair the problem above.", "do": [
+            { "write": { "path": "fix.txt", "text": "now it is fixed\n" } }, { "say": "Repaired." },
+        ] }]),
+    );
+    let job = mesh.job("Write fix.txt");
+    mesh.answer(job, "Approve plan:v1?", "Approve");
+    let push = mesh.post_in(Some(job.thread), "Push ");
+    let text = json!({ "kind": "pr_text", "title": "Repair fix.txt", "body": "The second try." });
+    let rule = json!({ "tool": { "name": "report_result", "arguments": text } });
+    mesh.rules("claude", json!([{ "when": "kind pr_text", "do": [rule, { "say": "Ready." }] }]));
+    mesh.press(&push, "Push");
+    mesh.post_in(Some(job.thread), "CI failed: build");
+    mesh.options("github", json!({ "checks": "green" }));
+    mesh.answer(job, "Repair fix.txt", "Push");
+    mesh.post_in(Some(job.thread), "Merge pull request 5");
+    let pr: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(mesh.path("github/pr.json")).unwrap()).unwrap();
+    assert_eq!(pr["title"], "Repair fix.txt");
+    assert!(pr["body"].as_str().unwrap().contains("The second try."), "{pr}");
+    assert_eq!(mesh.github("pr create"), 1);
+}
+
+#[test]
 fn a_local_project_is_never_pushed() {
     let mesh = Mesh::with(Setup { completion: "local_only", ..Setup::default() }, |_| {});
     let job = mesh.job("Write fix.txt");

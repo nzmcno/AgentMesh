@@ -12,10 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Controller, pause_after};
 use crate::config::Config;
+use crate::domain::Agent;
 use crate::orchestration::coordinator::Control;
 use crate::orchestration::{Engine, Env, Inbound, Press};
 use crate::redact::redact;
-use crate::storage::{self, Store};
+use crate::storage::Store;
 
 /// The HTTP client gives up after 17 seconds and ignores the polling timeout,
 /// so a poll has to end well before that.
@@ -57,6 +58,7 @@ pub fn accept(cfg: &Config, bot_id: i64, update: Update) -> Option<Accepted> {
                 message_id: m.id.0,
                 forwarded: m.forward_origin().is_some() || m.via_bot.is_some(),
                 topic_name: topic_name(&m, bot_id),
+                reply_to: answered(&m, bot_id),
                 // Everything from here on is stored and given to agents.
                 text: redact(&text),
             }))
@@ -86,12 +88,29 @@ pub fn accept(cfg: &Config, bot_id: i64, update: Update) -> Option<Accepted> {
 /// A message in a topic refers to the one that created the topic. That tells us
 /// which job it was made for, but only if our own bot made it.
 fn topic_name(m: &Message, bot_id: i64) -> Option<String> {
-    let first = m.reply_to_message()?;
-    let by_us = first.from.as_ref().is_some_and(|u| i64::try_from(u.id.0) == Ok(bot_id));
-    first.forum_topic_created().filter(|_| by_us).map(|topic| topic.name.clone())
+    let first = m.reply_to_message().filter(|first| is_ours(first, bot_id))?;
+    first.forum_topic_created().map(|topic| topic.name.clone())
 }
 
-/// Poll until shutdown. The offset moves only past what is stored.
+/// The words of an agent that this message replies to. Only our own bot puts
+/// the name of an agent above them.
+fn answered(m: &Message, bot_id: i64) -> Option<(Agent, String)> {
+    let text = m.reply_to_message().filter(|first| is_ours(first, bot_id))?.text()?;
+    let (name, _) = text.strip_prefix('[')?.split_once(" • ")?;
+    let agent = Agent::ALL.iter().find(|a| a.label() == name)?;
+    Some((*agent, redact(text)))
+}
+
+fn is_ours(m: &Message, bot_id: i64) -> bool {
+    m.from.as_ref().is_some_and(|u| i64::try_from(u.id.0) == Ok(bot_id))
+}
+
+/// Pause after an update that could not be stored, for example because the
+/// disk is full.
+const NOT_STORED: Duration = Duration::from_secs(2);
+
+/// Poll until shutdown. Asking for an update tells Telegram to forget all
+/// before it, so the offset moves only past what is stored.
 pub async fn receive(
     controller: Controller,
     env: Arc<Env>,
@@ -100,7 +119,9 @@ pub async fn receive(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let bot_id = controller.id;
-    let mut offset = store.tx(move |c| storage::next_offset(c, bot_id)).await?;
+    // Without an offset Telegram sends whatever it still has. What we know
+    // already is recognised by its number.
+    let mut offset = 0;
     let mut failures = 0u32;
     loop {
         let request = controller
@@ -117,6 +138,9 @@ pub async fn receive(
         let updates = match updates {
             Ok(updates) => {
                 failures = 0;
+                // What was confirmed with it is gone now. After a quiet week the
+                // numbers can begin anywhere, also below the last one.
+                offset = 0;
                 updates
             }
             Err(e) => {
@@ -133,19 +157,28 @@ pub async fn receive(
             let id = i64::from(update.id.0);
             let (ack, stored) = oneshot::channel();
             let event = match accept(&env.cfg, bot_id, update) {
-                Some(Accepted::Message(m)) => Control::Message(m, ack),
-                Some(Accepted::Press(p)) => Control::Press(p, ack),
+                Some(Accepted::Message(m)) => Some(Control::Message(m, ack)),
+                Some(Accepted::Press(p)) => Some(Control::Press(p, ack)),
+                None => None,
+            };
+            let is_stored = match event {
+                Some(event) => {
+                    if control.send(event).await.is_err() {
+                        return Ok(()); // the service is ending
+                    }
+                    stored.await.is_ok()
+                }
                 None => {
                     let env = env.clone();
-                    store.tx(move |c| Engine::new(c, &env, "").skip(id)).await?;
-                    offset = id + 1;
-                    continue;
+                    store.tx(move |c| Engine::new(c, &env, "").skip(id)).await.is_ok()
                 }
             };
-            // If this fails the service is ending; the update is fetched again
-            // after the restart and recognised by its number.
-            if control.send(event).await.is_err() || stored.await.is_err() {
-                return Ok(());
+            if !is_stored {
+                tracing::warn!(update = id, "an update was not stored, so it is fetched again");
+                tokio::select! {
+                    () = shutdown.cancelled() => return Ok(()),
+                    () = sleep(NOT_STORED) => break,
+                }
             }
             offset = id + 1;
         }
@@ -236,5 +269,20 @@ mod tests {
         };
         assert_eq!(name(99).as_deref(), Some("J-00004 | Fix it"));
         assert_eq!(name(98), None);
+    }
+
+    #[test]
+    fn a_reply_names_the_agent_only_if_our_bot_wrote_it() {
+        let to = |by: u64, text: &str| {
+            let chat = json!({ "id": CHAT, "type": "supergroup", "title": "t" });
+            let first = json!({ "message_id": 12, "date": 1, "from": user(by, by == 99), "chat": chat, "text": text });
+            inbound(&json!({ "reply_to_message": first })).reply_to.map(|(agent, _)| agent)
+        };
+        assert_eq!(to(99, "[Codex • Plan reviewer]\nFine."), Some(Agent::Codex));
+        assert_eq!(to(99, "[OpenCode • Lead] (2)\nmore"), Some(Agent::OpenCode));
+        assert_eq!(to(98, "[Codex • Plan reviewer]\nFine."), None, "somebody else wrote that");
+        for other in ["⚙️ Paused.", "[Nobody • Lead]\nx", "[Codex] x", "plain"] {
+            assert_eq!(to(99, other), None, "{other}");
+        }
     }
 }

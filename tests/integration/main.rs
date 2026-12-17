@@ -4,6 +4,7 @@
 mod support;
 
 mod agents;
+mod install;
 mod jobs;
 mod recovery;
 mod surface;
