@@ -42,8 +42,11 @@ flowchart LR
   stored. It stays open until a later audit by an agent that did not write the commit says `fixed` or `invalid`, and
   it cannot be `fixed` in the commit it was found in. An author's word does not close it; what only an author called
   fixed is shown to the owner as open. A finding of a code review that the owner accepted is closed, but keeps its id,
-  so that ids never shift. A finding marked `still_open` is the same problem as the finding itself, so the job stops
-  if it comes back after a repair.
+  so that ids never shift. A finding reported again with the same path and summary keeps its id and is open again.
+  A finding marked `still_open` is the same problem as the finding itself, so the job stops if it comes back after a
+  repair. Findings of a plan review are not in the list: they are settled by the next plan.
+- In a supervised job the code reviewer is shown the open findings of earlier rounds by id, not those about the commit
+  it reviews, and `/findings` lists them all for the owner.
 - `gap` and `not_run` block, like a major finding. `external_pending` (something only a person, a provider or a real
   environment can show) does not block the technical work, but it is shown as not verified in the question about the
   push, in the pull request and in the final report. Nothing is ever called ready for production.

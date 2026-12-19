@@ -12,4 +12,4 @@ description: Resolve blocking review findings or failed checks with a targeted c
 
 If a finding is mistaken, leave the code alone and show the evidence. Somebody independent decides.
 
-Hand in a summary that goes through the findings one by one: what you changed, or why not.
+Hand in a summary that goes through the findings one by one, by their ids (`F-2`) where the runtime gave them: what you changed, or why not.

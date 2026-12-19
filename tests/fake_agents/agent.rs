@@ -5,8 +5,9 @@
 //!
 //! `FAKE_DIR` holds `rules.json`, a list of `{"when": "...", "do": [...]}`. The
 //! first rule whose text occurs in what the prompt asks for now decides what
-//! happens; without one the agent answers "ok". Everything noteworthy is
-//! appended to `log.jsonl`.
+//! happens; without one the agent answers "ok". A rule with `"once": true` is
+//! used one time only, which a file `used-<its place>` remembers until the
+//! rules are written again. Everything noteworthy is appended to `log.jsonl`.
 
 mod github;
 
@@ -76,8 +77,17 @@ fn call_tool(server: &Value, name: &str, arguments: &Value) -> Value {
 
 /// Put what the prompt says about this turn into the script.
 fn fill_in(step: &Value, task: &str) -> Value {
-    let reviewed = task.split("and reviewed \"").nth(1).and_then(|t| t.split('"').next()).unwrap_or_default();
-    serde_json::from_str(&step.to_string().replace("$REVIEWED", reviewed)).unwrap()
+    let quoted = |after: &str, name: &str| {
+        let found = task.split(after).nth(1).and_then(|t| t.split('"').next());
+        // A script that needs it and does not get it is a broken test, not an empty value.
+        assert!(found.is_some() || !step.to_string().contains(name), "the prompt has no {after:?}:\n{task}");
+        found.unwrap_or_default().to_owned()
+    };
+    let text = step
+        .to_string()
+        .replace("$REVIEWED", &quoted("and reviewed \"", "$REVIEWED"))
+        .replace("$SUBJECT", &quoted("and subject \"", "$SUBJECT"));
+    serde_json::from_str(&text).unwrap()
 }
 
 impl Agent {
@@ -159,7 +169,17 @@ impl Agent {
         let rules: Vec<Value> = serde_json::from_str(&text).unwrap();
         // Background such as earlier messages must not trigger a rule.
         let (_, task) = prompt.rsplit_once("For you now:").unwrap_or(("", prompt));
-        let rule = rules.iter().find(|r| task.contains(r["when"].as_str().unwrap()));
+        // Creating the file is the one atomic step, also for two turns at once.
+        let take = |at: usize| {
+            let file = self.dir.join(format!("used-{at}"));
+            std::fs::OpenOptions::new().write(true).create_new(true).open(file).is_ok()
+        };
+        let rule = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| task.contains(r["when"].as_str().unwrap()))
+            .find(|(at, r)| r["once"] != true || take(*at))
+            .map(|(_, r)| r);
         let steps = rule.map_or_else(|| vec![json!({ "say": "ok" })], |r| r["do"].as_array().unwrap().clone());
         steps.iter().map(|step| fill_in(step, task)).collect()
     }

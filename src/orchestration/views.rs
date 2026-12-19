@@ -28,7 +28,7 @@ Commands for a job also work here with its number first, such as /cancel J-5";
 const HELP_JOB: &str = "\
 Write here to talk to the lead, or to one agent with @codex or /ask codex.
 
-/status, /plan, /diff, /tests, /review, /audit - what there is
+/status, /plan, /diff, /tests, /review, /audit, /findings - what there is
 /approve <code>, /reject <code> [why] - if you do not want to use the buttons
 /pause, /resume, /cancel, /retry
 /lead <agent> - another lead, after the current turn
@@ -36,6 +36,10 @@ Write here to talk to the lead, or to one agent with @codex or /ask codex.
 /skill <name> - let the lead use a skill
 /close - close the topic of a finished job
 /new <task> - a new job with a topic of its own";
+
+/// Findings listed by `/findings`. Open ones come first, and more than this
+/// many are only possible after many rounds.
+const FINDINGS: usize = 40;
 
 impl Engine<'_> {
     pub(super) fn help(job: Option<&Job>) -> &'static str {
@@ -199,6 +203,28 @@ impl Engine<'_> {
         let Some((last, current)) = self.last_audit(job)? else { return Ok("Nothing was audited yet.".into()) };
         let age = if current { "" } else { " (of earlier evidence, so it does not count any more)" };
         Ok(format!("{}{age}\n\n{}", by(&last), prompts::describe(&last)))
+    }
+
+    /// Every blocking finding of a code review or an audit of a supervised job
+    /// by its id, the open ones first, and what became of each.
+    pub(super) fn findings_text(&self, job: &Job) -> Result<String> {
+        if !audit_required(job.mode) {
+            return Ok(format!(
+                "Findings get ids only in supervised jobs, and this one is {}. /review shows the reviews.",
+                job.mode
+            ));
+        }
+        let mut ledger = self.ledger(job)?;
+        if ledger.is_empty() {
+            return Ok("No code review or audit found anything that blocks so far.".into());
+        }
+        let open = ledger.iter().filter(|e| e.is_open()).count();
+        ledger.sort_by_key(|e| !e.is_open());
+        let lines: Vec<String> =
+            ledger.iter().take(FINDINGS).map(|e| policy::visible(&clip(&e.render(), 400))).collect();
+        let more = ledger.len().saturating_sub(FINDINGS);
+        let more = if more > 0 { format!("\nand {more} more") } else { String::new() };
+        Ok(format!("{} found, {open} still open:\n{}{more}", ledger.len(), lines.join("\n")))
     }
 
     /// Title and text for the pull request, as an agent wrote them.

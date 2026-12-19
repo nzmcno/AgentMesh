@@ -196,13 +196,23 @@ fn a_normal_stop_is_quick_and_leaves_no_process_behind() {
 #[test]
 fn a_job_survives_a_crash_at_any_moment() {
     for shift in [0, 5, 9] {
-        crash_all_the_way(shift);
+        crash_all_the_way(shift, "Write fix.txt");
     }
 }
 
-fn crash_all_the_way(shift: u64) {
+#[test]
+fn a_supervised_job_survives_a_crash_at_any_moment() {
+    let mesh = crash_all_the_way(3, "/new --supervised Write fix.txt");
+    // Whatever was interrupted, what was merged had a passing audit of its commit.
+    let sql = "SELECT count(*) FROM artifacts WHERE kind = 'quality_audit' AND subject LIKE
+               (SELECT head_sha FROM jobs) || ':%'";
+    let audits: i64 = mesh.db().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(audits >= 1, "merged without an audit of its commit");
+}
+
+fn crash_all_the_way(shift: u64, task: &str) -> Mesh {
     let mut mesh = Mesh::with(Setup { orchestration: "cancel_grace_seconds = 1", ..Setup::default() }, |_| {});
-    mesh.say(None, "Write fix.txt");
+    mesh.say(None, task);
     let mut answered = HashSet::new();
     let mut kills = 0u64;
     let finished = |mesh: &Mesh| mesh.posted("Merged as") > 0;
@@ -229,4 +239,5 @@ fn crash_all_the_way(shift: u64) {
     assert!(mesh.github("pr merge") >= 1 && mesh.github("pr create") >= 1);
     let jobs: i64 = mesh.db().query_row("SELECT count(*) FROM jobs", [], |r| r.get(0)).unwrap();
     assert_eq!(jobs, 1);
+    mesh
 }

@@ -6,6 +6,7 @@ use std::fmt::Write;
 
 use super::Engine;
 use crate::domain::evidence::{Audit, Plan, Report, Research, Review};
+use crate::domain::workflow::audit_required;
 use crate::domain::{Access, Completion, Mode, Role, Stage, TaskState, clip, short};
 use crate::storage::jobs::Job;
 use crate::storage::records::{self, Artifact};
@@ -49,6 +50,9 @@ pub fn data(source: &str, text: &str) -> String {
     let text = text.trim().replace("</data", "<\u{200b}/data").replace("<data", "<\u{200b}data");
     format!("<data from=\"{source}\">\n{text}\n</data>")
 }
+
+/// Open findings shown to a code reviewer; `/findings` has all of them.
+const EARLIER: usize = 20;
 
 /// An artifact in words.
 pub fn describe(a: &Artifact) -> String {
@@ -226,8 +230,9 @@ impl Engine<'_> {
         {
             add("What has to be repaired".into(), &problem.creator, &problem.body);
         }
-        if task.role == Role::CodeReviewer {
-            // What was found before, so that it can be checked again.
+        // What was found before, so that it can be checked again. A supervised
+        // job has the open findings by their ids instead, further below.
+        if task.role == Role::CodeReviewer && !audit_required(job.mode) {
             let reviews = records::artifacts(self.c, job.id, records::CODE_REVIEW)?;
             if let Some(last) = reviews.last().filter(|r| r.subject != task.revision) {
                 add("Findings about an earlier commit".into(), &last.creator, &describe(last));
@@ -257,6 +262,22 @@ impl Engine<'_> {
         }
         if task.role == Role::QualityAuditor {
             self.audit_material(job, task, &mut add)?;
+        }
+        // A repair can leave a finding as it was. Findings about this very commit
+        // are left out, so that a second reviewer judges it on its own.
+        if task.role == Role::CodeReviewer {
+            let ledger = self.ledger(job)?;
+            let earlier: Vec<String> = ledger
+                .iter()
+                .filter(|e| e.is_open() && e.sha != task.revision)
+                .take(EARLIER)
+                .map(super::quality::Entry::render)
+                .collect();
+            if !earlier.is_empty() {
+                let title = "Findings of earlier rounds that are still open. If this commit still has one, report it \
+                             again with the same path and summary, so that it keeps its id";
+                add(title.into(), "the stored reviews and audits", &earlier.join("\n"));
+            }
         }
         Ok(out)
     }

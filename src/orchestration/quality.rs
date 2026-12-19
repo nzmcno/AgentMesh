@@ -102,9 +102,16 @@ impl Engine<'_> {
                 }
             };
             for finding in found.into_iter().filter(|f| f.severity.blocks()) {
-                let id = format!("F-{}", ledger.len() + 1);
                 let source = source.clone();
                 let sha = sha.clone();
+                // The same finding reported again keeps its id and is open again,
+                // now about the newer commit.
+                if let Some(entry) = ledger.iter_mut().find(|e| e.finding.key() == finding.key()) {
+                    *entry =
+                        Entry { id: entry.id.clone(), finding, source, sha, accepted, last: None, last_counts: false };
+                    continue;
+                }
+                let id = format!("F-{}", ledger.len() + 1);
                 ledger.push(Entry { id, finding, source, sha, accepted, last: None, last_counts: false });
             }
         }

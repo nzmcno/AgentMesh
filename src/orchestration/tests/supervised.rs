@@ -139,8 +139,13 @@ fn what_the_audit_finds_is_repaired_and_everything_is_done_again() {
     assert!(prompt.contains("The test passes without the fix"), "the writer sees the findings itself:\n{prompt}");
     assert!(prompt.contains("F-1 [major] a.rs:2 The test passes without the fix"), "by its id:\n{prompt}");
     w.act();
+    let thread = Some(World::thread(job.id));
+    w.write(thread, "/findings");
+    assert!(w.said("1 found, 1 still open:\nF-1 [major] a.rs:2 The test passes without the fix"));
     // A new commit: its own review, its own checks, its own audit.
-    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
+    let prompt = w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
+    let shown = prompt.contains("Findings of earlier rounds that are still open") && prompt.contains("F-1 [major]");
+    assert!(shown, "{prompt}");
     assert_eq!(w.act(), [Action::Checks { sha: sha(2) }]);
     let (agent, task, subject) = w.auditing();
     // It cannot pass by forgetting what was found before.
@@ -152,6 +157,8 @@ fn what_the_audit_finds_is_repaired_and_everything_is_done_again() {
     assert!(prompt.contains("Open findings of earlier rounds") && prompt.contains("F-1 [major]"), "{prompt}");
     let ledger = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
     assert!(ledger.len() == 1 && !ledger[0].is_open(), "closed by an independent audit");
+    w.write(thread, "/findings");
+    assert!(w.said("1 found, 0 still open:\nF-1 [major]") && w.said("fixed according to an audit"));
     let job = w.load(job.id);
     assert_eq!((job.state, job.outcome), (JobState::Done, Some(Outcome::LocalComplete)));
 }
@@ -598,6 +605,64 @@ fn the_audit_and_the_mode_can_be_asked_for() {
     w.write(thread, "/audit");
     let shown = w.posts().pop().unwrap();
     assert!(shown.contains("by OpenCode (independent)") && shown.contains("AC-1 not verified here"), "{shown}");
+}
+
+#[test]
+fn findings_are_only_numbered_in_supervised_jobs() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.write(Some(World::thread(job.id)), "/findings");
+    assert!(w.said("Findings get ids only in supervised jobs, and this one is full."));
+    let job = w.job("/new --supervised Fix it");
+    w.write(Some(World::thread(job.id)), "/findings");
+    assert!(w.said("No code review or audit found anything that blocks so far."));
+    w.write(None, &format!("/findings {}", job.id));
+    assert_eq!(w.posts().iter().filter(|p| p.contains("found anything that blocks")).count(), 2, "also from General");
+}
+
+#[test]
+fn a_finding_reported_again_keeps_its_id() {
+    let mut w = World::new(LOCAL);
+    let job = w.reviewed_and_tested("/new --supervised Fix it");
+    w.audits(|s| audit(s, &["verified"], &["Race"]));
+    w.works(Agent::Claude, Role::Lead, "Lock it.");
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    // The reviewer of the repair finds the same thing, as it was asked to report it.
+    let prompt = w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &["Race"]));
+    assert!(prompt.contains("report it again with the same path and summary"), "{prompt}");
+    let entries = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
+    assert_eq!(entries.iter().map(|e| (e.id.as_str(), e.sha.as_str())).collect::<Vec<_>>(), [("F-1", sha(2).as_str())]);
+    assert!(entries[0].source.starts_with("the code review of"));
+    let job = w.load(job.id);
+    assert_eq!(job.state, JobState::Blocked);
+    assert!(job.reason.unwrap().contains("the same problem came back"));
+}
+
+#[test]
+fn a_code_reviewer_is_not_shown_what_was_closed() {
+    let mut w = World::new(FULL);
+    let job = w.reviewed_and_tested("/new --supervised Fix it");
+    w.audits(|s| audit(s, &["verified"], &["Race"]));
+    w.works(Agent::Claude, Role::Lead, "Lock it.");
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
+    w.act();
+    w.audits(|s| audit_with(s, &["verified"], &[], &[("F-1", "fixed")]));
+    w.works(Agent::Claude, Role::Lead, &block("pr_text", json!({ "title": "Fix it", "body": "Why and how" })));
+    w.tap(&job, Gate::PushPr, YES);
+    let open = w.orders().pop().unwrap();
+    let done = w.well(&open);
+    w.end(&open, Ok(done));
+    // CI fails: one more repair, and a new commit to review.
+    let poll = w.orders().pop().unwrap();
+    w.end(&poll, Ok(Done::Ci(Ci::Failed("CI failed: build".into()))));
+    w.works(Agent::Claude, Role::Lead, "Fix the build.");
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    let prompt = w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(3), &[]));
+    assert!(!prompt.contains("Findings of earlier rounds"), "F-1 was closed:\n{prompt}");
 }
 
 #[test]

@@ -509,6 +509,12 @@ impl Mesh {
     pub fn rules(&self, agent: &str, rules: Value) {
         let mut all: Vec<Value> = rules.as_array().unwrap().clone();
         all.extend(serde_json::from_str::<Vec<Value>>(TEAM).unwrap());
+        // New rules: every rule that runs once may run again.
+        for entry in std::fs::read_dir(self.path(agent)).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("used-") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
         std::fs::write(self.path(agent).join("rules.json"), json!(all).to_string()).unwrap();
     }
 

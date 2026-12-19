@@ -639,6 +639,7 @@ impl Engine<'_> {
             "tests" => self.tests_text(job)?,
             "review" => self.review_text(job)?,
             "audit" => self.audit_text(job)?,
+            "findings" => self.findings_text(job)?,
             "approve" => decide(self, job.id, YES)?,
             "reject" => decide(self, job.id, NO)?,
             "ask" => {
@@ -1042,7 +1043,7 @@ fn is_general(name: &str) -> bool {
 }
 
 fn is_for_job(name: &str) -> bool {
-    let all = "plan diff tests review audit approve reject ask lead mode pause resume cancel retry close";
+    let all = "plan diff tests review audit findings approve reject ask lead mode pause resume cancel retry close";
     all.split(' ').any(|n| n == name)
 }
 

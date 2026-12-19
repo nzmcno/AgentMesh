@@ -117,8 +117,9 @@ commit is reviewed, checked and audited again. You cannot accept a blocking audi
 an author of the commit could do it. What only a person or a real environment can show is listed as not verified, in the
 question about the push, in the pull request and in the final report. Nothing is called ready for production.
 
-Every blocking finding gets an id such as `F-2`, and each audit has to say for every open one whether it is fixed, with
-evidence, or still open. Only an agent that did not write the commit can close one.
+Every blocking finding of a code review or an audit gets an id such as `F-2`, and keeps it when it is reported again.
+Each audit has to say for every open one whether it is fixed, with evidence, or still open, and the next code reviewer
+is shown the open ones. Only an agent that did not write the commit can close one.
 
 A check counts only if it ran the command that is configured now; after you change one, open jobs run it again. If a
 commit changes a script that a check runs, what defines `make`, `npm`, `cargo` or `pytest`, or anything in `.github/`,
@@ -261,7 +262,7 @@ Ask, correct or add something at any time.
 
 | In a topic | |
 |---|---|
-| `/status`, `/plan`, `/diff`, `/tests`, `/review`, `/audit` | What there is so far |
+| `/status`, `/plan`, `/diff`, `/tests`, `/review`, `/audit`, `/findings` | What there is so far. `/findings` lists every blocking finding of a code review or an audit of a supervised job, by its id |
 | `/approve <code>`, `/reject <code> [why]` | Instead of the buttons. The code is in the question |
 | `/pause`, `/resume`, `/cancel`, `/retry` | `/cancel` ends the agent and everything it started. The folder stays |
 | `/lead <agent>`, `/mode <mode>` | Another lead, or another mode before anything is changed |
