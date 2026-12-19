@@ -385,7 +385,12 @@ impl<'a> Engine<'a> {
         self.note(job, "blocked", &reason)?;
         self.say(
             job,
-            &format!("⛔ Blocked at {}: {reason}\n\nWrite here what to do, or use /retry or /cancel.", job.stage),
+            // The reason can quote what agents found, which must not hide anything.
+            &format!(
+                "⛔ Blocked at {}: {}\n\nWrite here what to do, or use /retry or /cancel.",
+                job.stage,
+                policy::visible(&reason)
+            ),
         )
     }
 

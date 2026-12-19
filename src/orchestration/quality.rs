@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 
 use super::Engine;
 use super::advance::Draft;
-use crate::domain::evidence::{Audit, Plan, Review, criterion_id};
+use crate::domain::evidence::{Audit, Disposition, Earlier, Finding, Plan, Review, criterion_id};
 use crate::domain::workflow::{Reviewed, audit_required};
-use crate::domain::{Access, Agent, Gate, Role, Stage, hash, short};
+use crate::domain::{Access, Agent, Gate, Role, Stage, clip, hash, short};
 use crate::storage::jobs::Job;
 use crate::storage::records::{self, Artifact};
 use crate::storage::tasks::{self, Task};
+use crate::verification::checks;
 
 /// Hex digits of the digest in a quality subject. It tells evidence apart that
 /// the runtime recorded itself, so it does not have to resist an attacker.
@@ -22,7 +23,99 @@ const AUDIT: &str = "Audit the change of this job as it is in the commit you are
                      the plan above, by its number, against the change itself and the recorded checks. The summaries \
                      of the implementer and the reviewer are claims; check them.";
 
+/// A blocking finding of a code review or an audit of the job, by the id the
+/// runtime gave it. Computed from what is stored, which never changes, so an
+/// id always means the same finding and needs no table of its own.
+pub(super) struct Entry {
+    pub id: String,
+    pub finding: Finding,
+    /// Where it was found, such as "the audit of 1a2b3c4d5e by OpenCode".
+    pub source: String,
+    /// The commit it was found in.
+    pub sha: String,
+    /// The owner accepted the review it comes from, after it was stored.
+    pub accepted: bool,
+    /// What the last audit said about it.
+    pub last: Option<Earlier>,
+    /// Whether that audit counts as independent.
+    pub last_counts: bool,
+}
+
+/// Evidence of an agent shown in a list of findings.
+const SHOWN: usize = 300;
+
+impl Entry {
+    /// Only an independent audit closes a finding, with evidence, unless the
+    /// owner accepted it.
+    pub fn is_open(&self) -> bool {
+        let closed = self.last_counts
+            && self.last.as_ref().is_some_and(|e| matches!(e.disposition, Disposition::Fixed | Disposition::Invalid));
+        !self.accepted && !closed
+    }
+
+    pub fn render(&self) -> String {
+        let state = match &self.last {
+            _ if self.accepted => "accepted by the owner".to_owned(),
+            None => "open".to_owned(),
+            Some(e) => {
+                let whose = if self.last_counts { "an audit" } else { "an author, so it is still open" };
+                format!("{} according to {whose}: {}", e.disposition.label(), clip(e.evidence.trim(), SHOWN))
+            }
+        };
+        format!("{} {} (from {}; {state})", self.id, clip(&self.finding.render(), SHOWN * 2), self.source)
+    }
+}
+
 impl Engine<'_> {
+    /// Every blocking finding of a supervised job so far, in the order it was
+    /// stored.
+    pub(super) fn ledger(&self, job: &Job) -> Result<Vec<Entry>> {
+        if !audit_required(job.mode) {
+            return Ok(vec![]);
+        }
+        let mut all = records::artifacts(self.c, job.id, records::CODE_REVIEW)?;
+        all.extend(records::artifacts(self.c, job.id, records::QUALITY_AUDIT)?);
+        all.sort_by_key(|a| a.id);
+        let mut ledger: Vec<Entry> = vec![];
+        for artifact in &all {
+            let who = records::creator(artifact).map_or("somebody", Agent::label);
+            let sha = artifact.subject.split(':').next().unwrap_or_default().to_owned();
+            let (found, source, accepted) = match artifact.kind.as_str() {
+                records::QUALITY_AUDIT => {
+                    let audit: Audit = artifact.parse()?;
+                    let counts = artifact.independent || self.cfg().orchestration.allow_self_review_as_independent;
+                    for earlier in &audit.prior_findings {
+                        if let Some(entry) = ledger.iter_mut().find(|e| e.id == earlier.id.trim()) {
+                            entry.last = Some(earlier.clone());
+                            entry.last_counts = counts;
+                        }
+                    }
+                    (audit.findings, format!("the audit of {} by {who}", short(&sha)), false)
+                }
+                _ => {
+                    // Only what the owner could have seen counts as accepted.
+                    let target = super::gates::review_target(&artifact.subject);
+                    let when = records::approved_ms(self.c, job.id, Gate::Review, &target)?;
+                    let accepted = when.is_some_and(|ms| artifact.created_ms <= ms);
+                    let review: Review = artifact.parse()?;
+                    (review.findings, format!("the code review of {} by {who}", short(&sha)), accepted)
+                }
+            };
+            for finding in found.into_iter().filter(|f| f.severity.blocks()) {
+                let id = format!("F-{}", ledger.len() + 1);
+                let source = source.clone();
+                let sha = sha.clone();
+                ledger.push(Entry { id, finding, source, sha, accepted, last: None, last_counts: false });
+            }
+        }
+        Ok(ledger)
+    }
+
+    /// The open findings as lines, for the owner.
+    pub(super) fn open_findings(&self, job: &Job) -> Result<Vec<String>> {
+        Ok(self.ledger(job)?.iter().filter(|e| e.is_open()).map(Entry::render).collect())
+    }
+
     /// What an audit of the current commit is about: the commit, and a digest
     /// of the plan, the required checks and every run that was recorded for
     /// it. If any of them changes, an earlier audit no longer counts.
@@ -135,15 +228,41 @@ impl Engine<'_> {
             )));
         }
         let sha = task.revision.split(':').next().unwrap_or_default();
-        let required = self.project(job).map_or(&[][..], |p| &p.required_checks);
         let runs = records::checks_for(self.c, job.id, sha)?;
-        let passed =
-            |name: &str| required.iter().any(|r| r == name) && runs.iter().any(|r| r.name == name && r.passed());
-        // Earlier findings get their ids from the runtime, never from an agent.
-        if let Some(earlier) = audit.prior_findings.first() {
+        let passed = |name: &str| {
+            self.project(job).is_some_and(|p| {
+                p.required_checks.iter().any(|r| r == name)
+                    && runs.iter().any(|r| r.name == name && r.passed() && checks::is_current(p, r))
+            })
+        };
+        // Earlier findings get their ids from the runtime, never from an agent,
+        // and none of the open ones may be left out.
+        let ledger = self.ledger(job)?;
+        let open: BTreeSet<&str> = ledger.iter().filter(|e| e.is_open()).map(|e| e.id.as_str()).collect();
+        let given: BTreeSet<&str> = audit.prior_findings.iter().map(|e| e.id.trim()).collect();
+        if let Some(unknown) = given.iter().find(|id| !ledger.iter().any(|e| e.id == **id)) {
+            return Ok(Err(format!("{unknown:?} is not a finding the runtime listed for you")));
+        }
+        // Named in full: it may have been found while this audit ran.
+        let left_out: Vec<String> = ledger
+            .iter()
+            .filter(|e| open.contains(e.id.as_str()) && !given.contains(e.id.as_str()))
+            .map(Entry::render)
+            .collect();
+        if !left_out.is_empty() {
             return Ok(Err(format!(
-                "{:?} is not a finding the runtime listed for you; leave prior_findings empty",
-                earlier.id
+                "prior_findings must settle every open finding: fixed or invalid with evidence, or still_open. \
+                 Missing:\n{}",
+                left_out.join("\n")
+            )));
+        }
+        // What was found in a commit cannot have been fixed in that same commit.
+        let fixed = audit.prior_findings.iter().filter(|e| e.disposition == Disposition::Fixed);
+        if let Some(same) = fixed.filter_map(|e| ledger.iter().find(|l| l.id == e.id.trim())).find(|l| l.sha == sha) {
+            return Ok(Err(format!(
+                "{} was found in {}, the commit you audit, so it cannot be fixed in it: say still_open or invalid",
+                same.id,
+                short(sha)
             )));
         }
         for named in audit.coverage.iter().flat_map(|c| &c.checks) {
@@ -179,6 +298,12 @@ impl Engine<'_> {
         if let Some(last) = audits.last().filter(|a| a.subject != task.revision && blocks(a)) {
             add("What the audit before found".into(), &last.creator, &super::prompts::describe(last));
         }
+        let open = self.open_findings(job)?;
+        if !open.is_empty() {
+            let how = "Settle each of them in prior_findings, by its id: {\"id\": \"F-1\", \"disposition\": \"fixed\", \
+                       \"evidence\": \"…\"}. fixed and invalid need evidence you checked; otherwise still_open.";
+            add(format!("Open findings of earlier rounds. {how}"), "the stored reviews and audits", &open.join("\n"));
+        }
         Ok(())
     }
 
@@ -186,10 +311,17 @@ impl Engine<'_> {
     pub(super) fn audit_question(&self, job: &Job) -> Result<String> {
         let last = self.last_audit(job)?.filter(|(_, current)| *current).map(|(audit, _)| audit);
         let who = last.as_ref().and_then(records::creator).map_or("an author", Agent::label);
-        Ok(format!(
+        let mut question = format!(
             "Only {who} could audit this, and {who} wrote part of it. Its audit found nothing that blocks, but that is \
-             weaker than an audit by another agent. Accept it?"
-        ))
+             weaker than an audit by another agent."
+        );
+        // What only an author called fixed is still open, and the owner decides with that in view.
+        let open = self.open_findings(job)?;
+        if !open.is_empty() {
+            question.push_str(&format!("\n\nStill open, because only an author looked:\n{}", open.join("\n")));
+        }
+        question.push_str("\n\nAccept it?");
+        Ok(question)
     }
 
     /// The newest audit of the current subject, and whether it is current.

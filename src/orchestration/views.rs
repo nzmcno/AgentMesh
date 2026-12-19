@@ -10,7 +10,7 @@ use crate::domain::{Agent, JobId, JobState, Mode, Outcome, TaskState, clip, shor
 use crate::policy;
 use crate::redact::redact;
 use crate::storage::jobs::{self, Job};
-use crate::storage::records::{self, Artifact};
+use crate::storage::records::{self, Artifact, CheckRun};
 use crate::storage::tasks;
 use crate::verification::checks;
 
@@ -168,7 +168,7 @@ impl Engine<'_> {
         }
         let mut out = format!("Checks for {}:", short(sha));
         for run in runs {
-            let _ = write!(out, "\n{}", run.render());
+            let _ = write!(out, "\n{}{}", run.render(), self.stale(job, &run));
             if !run.passed() {
                 let _ = write!(out, "\n{}", clip(&run.tail, 1_500));
             }
@@ -241,7 +241,7 @@ impl Engine<'_> {
             }
         }
         for run in records::checks_for(self.c, job.id, sha)?.iter().filter(|r| r.name != checks::CREDENTIALS) {
-            let _ = writeln!(out, "Check {}", run.render());
+            let _ = writeln!(out, "Check {}{}", run.render(), self.stale(job, run));
         }
         if audit_required(job.mode) {
             out.push_str(&self.audit_evidence(job)?);
@@ -249,10 +249,20 @@ impl Engine<'_> {
         if let Some(extra) = records::latest(self.c, job.id, records::EXTRA, Some(sha))? {
             let _ = writeln!(out, "⚠️ Also changed, but not named in the plan: {}", extra.body.replace('\n', ", "));
         }
+        if let Some(run) = records::latest(self.c, job.id, records::CHECK_FILES, Some(sha))? {
+            let _ = writeln!(out, "⚠️ Changes files that the checks or CI run: {}", run.body.replace('\n', ", "));
+        }
         if self.project(job).is_some_and(|p| p.required_checks.is_empty()) {
             out.push_str("No checks are configured for this project.\n");
         }
         Ok(out.trim_end().to_owned())
+    }
+
+    /// A mark for a run of another command than the configured one, which
+    /// does not count. The credentials check is the runtime's own.
+    pub(super) fn stale(&self, job: &Job, run: &CheckRun) -> &'static str {
+        let current = run.name == checks::CREDENTIALS || self.project(job).is_none_or(|p| checks::is_current(p, run));
+        if current { "" } else { " (another command than the configured one: it does not count)" }
     }
 
     /// The audit of the current commit in a few lines, with what nobody here
@@ -273,6 +283,16 @@ impl Engine<'_> {
         if !missing.is_empty() {
             let lines: Vec<String> = missing.iter().take(10).map(|l| policy::visible(&clip(l, 300))).collect();
             let _ = writeln!(out, "Not verified here:\n- {}", lines.join("\n- "));
+        }
+        let open = self.open_findings(job)?;
+        if !open.is_empty() {
+            let lines: Vec<String> = open.iter().take(10).map(|l| policy::visible(l)).collect();
+            let more = if open.len() > 10 {
+                format!("\n- and {} more, see /findings", open.len() - 10)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "Findings still open:\n- {}{more}", lines.join("\n- "));
         }
         Ok(out)
     }

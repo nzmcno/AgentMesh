@@ -432,6 +432,62 @@ fn files_outside_the_plan_are_shown_to_reviewer_and_owner() {
 }
 
 #[test]
+fn a_change_of_what_the_checks_run_is_pointed_out() {
+    let mut w = World::new(
+        "required_checks = [\"test\"]\nallow_unsandboxed_checks = true\n\
+         commands = { test = { argv = [\"bash\", \"./scripts/test.sh\"] } }",
+    );
+    let job = w.job("Fix it");
+    w.planned();
+    w.tap(&job, Gate::Plan, YES);
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    let order = w.orders().into_iter().find(|o| matches!(o.action, Action::Commit { .. })).unwrap();
+    let files = ["a.rs", "scripts/test.sh", ".github/workflows/ci.yml", "scripts/other.sh"].map(str::to_owned).to_vec();
+    w.end(&order, Ok(Done::Commit(Commit { head: sha(1), stat: " 4 files changed".into(), files })));
+    let prompt = w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &[]));
+    let shown = "a check may pass because of the change itself\n\n<data from=\"git\">\nscripts/test.sh\n.github/workflows/ci.yml\n</data>";
+    assert!(prompt.contains(shown), "{prompt}");
+    let order = w.orders().pop().unwrap();
+    let argv = vec!["bash".to_owned(), "./scripts/test.sh".to_owned()];
+    w.end(&order, Ok(Done::Checks(vec![CheckRun { argv, ..check(&sha(1), "passed") }])));
+    assert_eq!(w.load(job.id).outcome, Some(Outcome::LocalComplete));
+    assert!(w.said("Changes files that the checks or CI run: scripts/test.sh, .github/workflows/ci.yml"));
+}
+
+#[test]
+fn a_run_of_another_command_than_the_configured_one_does_not_count() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.implemented(&job);
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &[]));
+    // A run of what the check was before the configuration changed, as if it
+    // had been recorded before a restart.
+    let old = CheckRun { argv: vec!["make".into(), "test".into()], started_ms: 0, ..check(&sha(1), "passed") };
+    records::add_check(&w.c, job.id, &old).unwrap();
+    let order = w.orders().pop().unwrap();
+    w.end(&order, Ok(Done::Checks(vec![])));
+    assert_eq!(w.load(job.id).outcome, None, "it does not count");
+    w.write(job.thread_id, "/tests");
+    assert!(w.said("(another command than the configured one: it does not count)"));
+    assert_eq!(w.act(), [Action::Checks { sha: sha(1) }], "it is run again, as configured now");
+    assert_eq!(w.load(job.id).outcome, Some(Outcome::LocalComplete));
+}
+
+#[test]
+fn checks_that_keep_running_another_command_stop_the_job() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("Fix it");
+    w.implemented(&job);
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &[]));
+    let order = w.orders().pop().unwrap();
+    let argv = vec!["make".to_owned(), "test".to_owned()];
+    w.end(&order, Ok(Done::Checks(vec![CheckRun { argv, ..check(&sha(1), "passed") }])));
+    let job = w.load(job.id);
+    assert_eq!(job.state, JobState::Blocked, "not run again and again");
+    assert!(job.reason.unwrap().contains("did not run the configured command"));
+}
+
+#[test]
 fn a_local_project_ends_with_a_tested_commit() {
     let mut w = World::new(LOCAL);
     let job = w.job("Fix it");

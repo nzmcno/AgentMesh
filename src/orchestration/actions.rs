@@ -492,6 +492,10 @@ impl Engine<'_> {
             if !extra.is_empty() {
                 self.keep(job, records::EXTRA, &commit.head, "git", &clip(&extra, 1_000))?;
             }
+            let run = self.project(job).map(|p| checks::run_by_checks(p, &commit.files).join("\n")).unwrap_or_default();
+            if !run.is_empty() {
+                self.keep(job, records::CHECK_FILES, &commit.head, "git", &clip(&run, 1_000))?;
+            }
             let shown = format!("{}\n\nCommit {}\n{}", clip(&said, 2_000), short(&commit.head), commit.stat);
             self.speak(job, &task.who(), &shown)?;
         } else {
@@ -598,6 +602,13 @@ impl Engine<'_> {
         let broken: Vec<&CheckRun> = runs.iter().filter(|r| r.result == "error").collect();
         if let Some(run) = broken.first() {
             return self.block(job, &format!("check {} could not be started: {}", run.name, run.tail));
+        }
+        // Such a run would not count, and the checks would run again forever.
+        if let Some(project) = self.project(job) {
+            let required = |r: &&CheckRun| project.required_checks.contains(&r.name);
+            if let Some(run) = runs.iter().filter(required).find(|r| !checks::is_current(project, r)) {
+                return self.block(job, &format!("check {} did not run the configured command", run.name));
+            }
         }
         Ok(())
     }

@@ -11,7 +11,7 @@ Look for, in this order:
 1. Wrong behaviour, missed acceptance criteria, broken callers.
 2. Security: permissions, untrusted input, secrets, injection.
 3. Lost or damaged data, races, failure in the middle, retries.
-4. Tests that would pass without the change, or that were weakened.
+4. Tests that would pass without the change, or that were weakened; changed check scripts, build files or CI.
 5. Work outside the plan, needless complexity, duplicated logic.
 
 Every finding names a file and line or a way to reproduce it. Severity: `blocker` and `major` must be repaired before the job goes on; use them only for real problems. `minor` and `suggestion` may stay.

@@ -154,8 +154,11 @@ impl Engine<'_> {
 
     fn checked(&self, job: &Job, sha: &str) -> Result<Checked> {
         let runs = records::checks_for(self.c, job.id, sha)?;
-        let required = self.project(job).map_or(&[][..], |p| &p.required_checks);
-        let result = |name: &String| runs.iter().find(|r| r.name == *name).map(|r| r.result.as_str());
+        let project = self.project(job);
+        let required = project.map_or(&[][..], |p| &p.required_checks);
+        // A run of another command than the configured one is run again.
+        let current = |r: &&records::CheckRun| project.is_some_and(|p| checks::is_current(p, r));
+        let result = |name: &String| runs.iter().filter(current).find(|r| r.name == *name).map(|r| r.result.as_str());
         // A check that could not be started says nothing about the change.
         if runs.is_empty() || required.iter().any(|name| matches!(result(name), None | Some("error"))) {
             return Ok(Checked::Missing);
@@ -215,8 +218,19 @@ impl Engine<'_> {
     }
 
     /// What stands in the way of the current commit, and a mark by which the
-    /// same trouble is recognised.
+    /// same trouble is recognised. In a supervised job the open findings are
+    /// added with their ids, so that the writer and the next audit speak of the
+    /// same thing.
     fn problem(&self, job: &Job) -> Result<(String, String)> {
+        let (text, fingerprint) = self.problem_itself(job)?;
+        let open = self.open_findings(job)?;
+        if open.is_empty() {
+            return Ok((text, fingerprint));
+        }
+        Ok((format!("{text}\n\nOpen findings, by the ids of the runtime:\n{}", open.join("\n")), fingerprint))
+    }
+
+    fn problem_itself(&self, job: &Job) -> Result<(String, String)> {
         let sha = job.head_sha.as_deref().unwrap_or_default();
         if job.ci.as_deref() == Some("failed")
             && let Some(ci) = records::latest(self.c, job.id, records::CI, Some(sha))?
@@ -239,7 +253,9 @@ impl Engine<'_> {
             let blocking = |a: &&Artifact| a.subject == subject && a.parse::<Audit>().is_ok_and(|r| !r.passes());
             if let Some(audit) = audits.iter().rev().find(blocking) {
                 let parsed: Audit = audit.parse()?;
-                return Ok((parsed.render(), parsed.fingerprint()));
+                let ledger = self.ledger(job)?;
+                let earlier = |id: &str| ledger.iter().find(|e| e.id == id).map(|e| e.finding.clone());
+                return Ok((parsed.render(), parsed.fingerprint(earlier)));
             }
         }
         let runs = records::checks_for(self.c, job.id, sha)?;

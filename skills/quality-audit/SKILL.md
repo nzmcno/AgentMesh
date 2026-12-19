@@ -9,7 +9,7 @@ Read only. Audit exactly the subject the runtime gave you. What the implementer 
 1. Read the approved plan, its numbered criteria (`AC-1` …), what the owner asked for and the rules of the repository.
 2. Read the change itself with `git diff <base> <commit>`, and the callers it affects. Look for changes outside the plan.
 3. For every criterion, find what really shows it: a test you read and the required check that ran it, code you read, a file you compared. A green check alone does not prove that a test means anything.
-4. Look for tests that would pass without the change: weakened assertions, skipped cases, regenerated golden files, mocks that hide the behaviour, changed check scripts or CI files.
+4. Look for tests that would pass without the change: weakened assertions, skipped cases, regenerated golden files, mocks that hide the behaviour, changed check scripts, build files that define the checks (Makefile, package.json, Cargo.toml, test configuration) or CI files.
 5. Check every earlier finding with an id again. `fixed` needs evidence that it is fixed, not that somebody said so. Do not repeat an open finding as a new one; mark it `still_open`.
 6. Look at what the risks of this change make relevant: permissions, untrusted input, secrets, failure in the middle, retries, concurrency, migrations, lost data, dependencies. Leave out what is unrelated.
 7. Keep apart what the runtime ran, what you saw yourself, what others claim, and what nobody here can check.

@@ -83,12 +83,25 @@ impl World {
         vec![status; criteria.len()]
     }
 
+    /// The ids of the findings an audit has to settle.
+    fn open_findings(&self, task: &Task) -> Vec<String> {
+        let job = self.load(task.job);
+        let ledger = self.engine(|e| e.ledger(&job)).0;
+        ledger.into_iter().filter(|e| e.is_open()).map(|e| e.id).collect()
+    }
+
+    fn settled(&self, task: &Task, disposition: &'static str, major: &[&str], status: &'static str) -> String {
+        let ids = self.open_findings(task);
+        let earlier: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), disposition)).collect();
+        audit_with(&task.revision, &self.coverage(task, status), major, &earlier)
+    }
+
     fn good_reply(&self, task: &Task) -> String {
         match prompts::wanted(&self.load(task.job), task) {
             Some("plan") => plan("Do it"),
             Some("research") => research(),
             Some("review") => review(&task.revision, &[]),
-            Some("audit") => audit(&task.revision, &self.coverage(task, "verified"), &[]),
+            Some("audit") => self.settled(task, "fixed", &[], "verified"),
             Some("pr_text") => block("pr_text", json!({ "title": "Fix it", "body": "Why" })),
             _ => "Done.".into(),
         }
@@ -119,7 +132,8 @@ impl World {
             }
             7 if task.role == Role::QualityAuditor => {
                 let status = *chance.of(&["gap", "not_run", "verified"]);
-                Ok(audit(&task.revision, &self.coverage(&task, status), &[&format!("a race {}", chance.below(3))]))
+                let disposition = *chance.of(&["still_open", "fixed", "invalid"]);
+                Ok(self.settled(&task, disposition, &[&format!("a race {}", chance.below(3))], status))
             }
             7 => fails(ErrorKind::Crashed),
             8 => fails(ErrorKind::Crashed),

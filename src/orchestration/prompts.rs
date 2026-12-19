@@ -245,8 +245,14 @@ impl Engine<'_> {
             if let Some(extra) = extra {
                 add("Changed files that the plan does not name".into(), "git", &extra.body);
             }
+            let run = records::latest(self.c, job.id, records::CHECK_FILES, job.head_sha.as_deref())?;
+            if let Some(run) = run {
+                let why = "Changed files that the checks or CI run: a check may pass because of the change itself";
+                add(why.into(), "git", &run.body);
+            }
             for run in records::checks_for(self.c, job.id, job.head_sha.as_deref().unwrap_or_default())? {
-                add(format!("Check {}", run.name), "runtime", &format!("{}\n{}", run.render(), clip(&run.tail, 1_500)));
+                let text = format!("{}{}\n{}", run.render(), self.stale(job, &run), clip(&run.tail, 1_500));
+                add(format!("Check {}", run.name), "runtime", &text);
             }
         }
         if task.role == Role::QualityAuditor {

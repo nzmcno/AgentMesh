@@ -137,14 +137,187 @@ fn what_the_audit_finds_is_repaired_and_everything_is_done_again() {
     assert!(prompt.contains("The test passes without the fix") && prompt.contains("AC-1 gap"), "{prompt}");
     let prompt = w.works(Agent::Codex, Role::Implementer, "Done.");
     assert!(prompt.contains("The test passes without the fix"), "the writer sees the findings itself:\n{prompt}");
+    assert!(prompt.contains("F-1 [major] a.rs:2 The test passes without the fix"), "by its id:\n{prompt}");
     w.act();
     // A new commit: its own review, its own checks, its own audit.
     w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
     assert_eq!(w.act(), [Action::Checks { sha: sha(2) }]);
-    let prompt = w.audits(|s| audit(s, &["verified"], &[]));
+    let (agent, task, subject) = w.auditing();
+    // It cannot pass by forgetting what was found before.
+    let forgot = audit(&subject, &["verified"], &[]);
+    let refused = w.tool(task, "report_result", report_of(&forgot)).unwrap_err();
+    assert!(refused.contains("must settle every open finding") && refused.contains("F-1"), "{refused}");
+    let prompt = w.works(agent, Role::QualityAuditor, &audit_with(&subject, &["verified"], &[], &[("F-1", "fixed")]));
     assert!(prompt.contains("What the audit before found") && prompt.contains("The test passes without"), "{prompt}");
+    assert!(prompt.contains("Open findings of earlier rounds") && prompt.contains("F-1 [major]"), "{prompt}");
+    let ledger = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
+    assert!(ledger.len() == 1 && !ledger[0].is_open(), "closed by an independent audit");
     let job = w.load(job.id);
     assert_eq!((job.state, job.outcome), (JobState::Done, Some(Outcome::LocalComplete)));
+}
+
+/// The arguments of the report in a scripted reply.
+fn report_of(reply: &str) -> Value {
+    let calls: Value =
+        serde_json::from_str(reply.split("```clawmesh\n").nth(1).unwrap().split("\n```").next().unwrap()).unwrap();
+    calls[0]["arguments"].clone()
+}
+
+#[test]
+fn every_finding_has_to_be_settled_by_somebody_independent() {
+    let mut w = World::new(LOCAL);
+    let job = w.job("/new --supervised Fix it");
+    w.implemented(&job);
+    // The code review finds something; the repair follows.
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &["No lock"]));
+    w.works(Agent::Claude, Role::Lead, "Lock it.");
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
+    w.act();
+    let (agent, task, subject) = w.auditing();
+    let refused = |w: &World, earlier: &[(&str, &str)]| {
+        let reply = audit_with(&subject, &["verified"], &[], earlier);
+        w.tool(task, "report_result", report_of(&reply)).unwrap_err()
+    };
+    assert!(refused(&w, &[("F-1", "fixed"), ("F-9", "fixed")]).contains("\"F-9\" is not a finding"));
+    assert!(refused(&w, &[("f-1", "fixed")]).contains("\"f-1\" is not a finding"));
+    let missing = refused(&w, &[]);
+    assert!(missing.contains("Missing:\nF-1 [major] a.rs:1 No lock"), "named in full: {missing}");
+    // Still open after its repair: the same problem as the review found.
+    w.works(agent, Role::QualityAuditor, &audit_with(&subject, &["verified"], &[], &[("F-1", "still_open")]));
+    let job = w.load(job.id);
+    assert_eq!(job.state, JobState::Blocked);
+    assert!(job.reason.unwrap().contains("the same problem came back"));
+    let entries = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
+    assert_eq!(entries.iter().map(|e| (e.id.as_str(), e.is_open())).collect::<Vec<_>>(), [("F-1", true)]);
+    assert!(entries[0].source.starts_with("the code review of") && entries[0].finding.summary == "No lock");
+}
+
+#[test]
+fn an_author_cannot_close_a_finding() {
+    let mut w = alone();
+    let job = w.job("/new --supervised Fix it");
+    w.works(Agent::Codex, Role::Lead, &plan("Do it"));
+    w.works(Agent::Codex, Role::PlanReviewer, &review("plan:v1", &[]));
+    w.tap(&job, Gate::Review, YES);
+    w.tap(&job, Gate::Plan, YES);
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    w.works(Agent::Codex, Role::CodeReviewer, &review(&sha(1), &[]));
+    w.tap(&job, Gate::Review, YES);
+    w.act();
+    w.audits(|s| audit(s, &["verified"], &["Race"]));
+    w.works(Agent::Codex, Role::Lead, "Lock it.");
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    w.works(Agent::Codex, Role::CodeReviewer, &review(&sha(2), &[]));
+    w.tap(&job, Gate::Review, YES);
+    w.act();
+    w.audits(|s| audit_with(s, &["verified"], &[], &[("F-1", "fixed")]));
+    let entries = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
+    assert!(entries[0].is_open(), "Codex wrote the fix and cannot close what was found");
+    assert!(entries[0].render().contains("fixed according to an author, so it is still open"));
+    // The owner decides whether that audit is enough, and sees what is open.
+    assert_eq!(w.load(job.id).state, JobState::WaitingApproval);
+    let question = w.posts().pop().unwrap();
+    assert!(question.contains("Still open, because only an author looked:\nF-1 [major] a.rs:2 Race"), "{question}");
+    w.tap(&job, Gate::Review, YES);
+    w.works(Agent::Codex, Role::Lead, &block("pr_text", json!({ "title": "Fix it", "body": "Why and how" })));
+    let push = w.posts().pop().unwrap();
+    assert!(push.contains("Findings still open:\n- F-1 [major]"), "{push}");
+}
+
+#[test]
+fn a_finding_is_not_fixed_in_the_commit_it_was_found_in() {
+    let mut w = World::new(LOCAL);
+    let job = w.reviewed_and_tested("/new --supervised Fix it");
+    let (_, task, first) = w.auditing();
+    w.finish(task, Ok(audit(&first, &["verified"], &["Race"])));
+    assert_eq!(w.load(job.id).stage, Stage::Repair);
+    // The checks of the same commit run again before anything was repaired.
+    records::add_check(&w.c, job.id, &CheckRun { started_ms: 99, ..check(&sha(1), "passed") }).unwrap();
+    let mut job = w.load(job.id);
+    job.stage = Stage::QualityAudit;
+    w.engine(|e| {
+        e.save(&mut job)?;
+        e.audit_work(&mut job)
+    });
+    let (_, task, second) = w.auditing();
+    assert_ne!(first, second);
+    let reply = audit_with(&second, &["verified"], &[], &[("F-1", "fixed")]);
+    let refused = w.tool(task, "report_result", report_of(&reply)).unwrap_err();
+    assert!(refused.contains("cannot be fixed in it"), "{refused}");
+    let reply = audit_with(&second, &["verified"], &[], &[("F-1", "invalid")]);
+    w.tool(task, "report_result", report_of(&reply)).unwrap();
+}
+
+#[test]
+fn a_closed_finding_is_not_asked_about_again() {
+    let mut w = World::new(LOCAL);
+    let job = w.reviewed_and_tested("/new --supervised Fix it");
+    w.audits(|s| audit(s, &["verified"], &["Race"]));
+    w.works(Agent::Claude, Role::Lead, "Lock it.");
+    w.works(Agent::Codex, Role::Implementer, "Done.");
+    w.act();
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
+    w.act();
+    let (_, task, subject) = w.auditing();
+    // New evidence for the same commit while it audits: one more audit, in which F-1 is closed.
+    records::add_check(&w.c, job.id, &CheckRun { started_ms: 99, ..check(&sha(2), "passed") }).unwrap();
+    w.finish(task, Ok(audit_with(&subject, &["verified"], &[], &[("F-1", "fixed")])));
+    let prompt = w.audits(|s| audit(s, &["verified"], &[]));
+    assert!(!prompt.contains("Open findings of earlier rounds"), "{prompt}");
+    assert_eq!(w.load(job.id).outcome, Some(Outcome::LocalComplete));
+}
+
+#[test]
+fn findings_the_owner_accepted_are_not_settled_again() {
+    let mut w = World::with(LOCAL, |cfg| cfg.orchestration.max_repair_rounds = 0);
+    let job = w.job("/new --supervised Fix it");
+    w.implemented(&job);
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &["Slow"]));
+    w.tap(&job, Gate::Review, YES);
+    w.act();
+    let (_, task, subject) = w.auditing();
+    // It keeps its id, so that later ids never shift; the owner closed it.
+    let entries = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
+    assert!(entries.len() == 1 && entries[0].accepted && !entries[0].is_open());
+    assert!(entries[0].render().ends_with("; accepted by the owner)"), "{}", entries[0].render());
+    w.finish(task, Ok(audit(&subject, &["verified"], &[])));
+    assert_eq!(w.load(job.id).outcome, Some(Outcome::LocalComplete));
+}
+
+#[test]
+fn a_review_stored_after_the_acceptance_is_not_accepted_with_it() {
+    let mut w = World::with(LOCAL, |cfg| cfg.orchestration.max_repair_rounds = 0);
+    let job = w.job("/new --supervised Fix it");
+    w.implemented(&job);
+    w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(1), &["Slow"]));
+    w.tap(&job, Gate::Review, YES);
+    // Another review of the same commit turns up later, which the owner never saw.
+    let body = json!({ "reviewed": sha(1), "verdict": "changes_requested", "findings": [
+        { "severity": "major", "summary": "Leaks a token", "evidence": "a.rs:9" },
+    ] })
+    .to_string();
+    let new = NewArtifact {
+        job: job.id,
+        kind: records::CODE_REVIEW,
+        subject: &sha(1),
+        creator: "opencode",
+        task: None,
+        independent: true,
+        body: &body,
+    };
+    records::add_artifact(&w.c, &new).unwrap();
+    w.c.execute(
+        "UPDATE artifacts SET created_ms = created_ms + 60000 WHERE kind = 'code_review' AND creator = 'opencode'",
+        [],
+    )
+    .unwrap();
+    let entries = w.engine(|e| e.ledger(&jobs::load(e.c, job.id)?)).0;
+    let open: Vec<(&str, bool)> = entries.iter().map(|e| (e.finding.summary.as_str(), e.is_open())).collect();
+    assert_eq!(open, [("Slow", false), ("Leaks a token", true)]);
 }
 
 #[test]
@@ -168,7 +341,8 @@ fn the_same_findings_twice_stop_the_job() {
     w.act();
     w.works(Agent::Claude, Role::CodeReviewer, &review(&sha(2), &[]));
     w.act();
-    w.audits(|s| audit(s, &["verified"], &["Race"]));
+    // Reported again and marked as still open: the same problem.
+    w.audits(|s| audit_with(s, &["verified"], &["Race"], &[("F-1", "still_open")]));
     let job = w.load(job.id);
     assert_eq!(job.state, JobState::Blocked);
     assert!(job.reason.unwrap().contains("the same problem came back"));

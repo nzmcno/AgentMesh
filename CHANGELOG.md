@@ -7,7 +7,11 @@ What a user notices. The section of a version is also the text of its release. T
 - A new mode, `supervised` (`/new --supervised`, `/mode supervised`, or `default_mode` for a project or for all): after the checks, an independent quality auditor compares the commit with every acceptance criterion of the plan and with what the checks recorded. Nothing is pushed and the job does not end before the audit has passed. What it finds is repaired like a finding of the code review. See [ADR 0002](docs/adr/0002-supervised-workflow.md).
 - `/audit` shows the audit of the current commit.
 - `auditor_priority` chooses who audits; without it, `reviewer_priority`.
-- The other modes work as before.
+- In supervised jobs every blocking finding gets an id (`F-1` …). Each audit has to settle every open one, and only an agent that did not write the commit can close it.
+- A check counts only if it ran the command that is configured now. After you change one, open jobs run it again.
+- A commit that changes a script a check runs, what defines `make`, `npm`, `cargo` or `pytest`, or anything in `.github/`, is pointed out to reviewers, the auditor and you.
+- Hidden characters in the reason a job stopped are spelled out, like everywhere else.
+- Otherwise the other modes work as before.
 
 ## 0.2.0
 

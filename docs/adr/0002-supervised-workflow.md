@@ -36,8 +36,14 @@ flowchart LR
 - The auditor hands in a structured `audit`: one entry of coverage for **every** acceptance criterion of the plan, by its
   number (`AC-1`, `AC-2`, … in the order of the plan), findings with the usual four severities, what it could not check,
   and a disposition of every finding that is still open from earlier rounds. The runtime refuses a report that skips or
-  invents a criterion, names a check that did not pass on this commit, or (from milestone 2) leaves out an open
-  finding. Before milestone 2 there are no ids, and an audit that names an earlier finding is refused.
+  invents a criterion, names a check that did not pass on this commit, names an id the runtime did not give, or leaves
+  out an open finding.
+- Every blocking finding of a code review or an audit of the job gets an id, `F-1`, `F-2`, … in the order it was
+  stored. It stays open until a later audit by an agent that did not write the commit says `fixed` or `invalid`, and
+  it cannot be `fixed` in the commit it was found in. An author's word does not close it; what only an author called
+  fixed is shown to the owner as open. A finding of a code review that the owner accepted is closed, but keeps its id,
+  so that ids never shift. A finding marked `still_open` is the same problem as the finding itself, so the job stops
+  if it comes back after a repair.
 - `gap` and `not_run` block, like a major finding. `external_pending` (something only a person, a provider or a real
   environment can show) does not block the technical work, but it is shown as not verified in the question about the
   push, in the pull request and in the final report. Nothing is ever called ready for production.
@@ -58,9 +64,9 @@ were changed to make the result smaller or safer.
 |---|---|---|
 | A versioned `quality` contract inside the plan, with criterion ids, check mappings, risk categories and external decisions | Criterion ids taken from the position in `acceptance_criteria` of the stored plan (`AC-1` …) | A stored plan never changes, so the position is a stable id. No change of the plan format, no new hashes for old plans, no second list the owner has to read. Mappings to checks enforced nothing more, because every required check must pass before an audit anyway |
 | Evidence references such as `check:123` | `checks`: names of required checks; the runtime refuses a name that did not pass on this commit | Names are what the owner configured. An agent cannot cite a run of another job or commit |
-| A database table for findings with an open/fixed lifecycle | Milestone 2: a ledger computed from the stored reviews and audits: every blocking finding gets a runtime id (`F-1` …) in the order it was stored; it is closed only by a later independent audit that says `fixed` or `invalid` with evidence | Artifacts are already immutable and few per job. No migration, no second state machine |
+| A database table for findings with an open/fixed lifecycle | A ledger computed from the stored reviews and audits: every blocking finding gets a runtime id (`F-1` …) in the order it was stored; it is closed only by a later independent audit that says `fixed` or `invalid` with evidence | Artifacts are already immutable and few per job. No migration, no second state machine |
 | A new report kind for the repair brief | The runtime's own description of the problem (failed checks, open findings with their ids) stays what the writer is given; the lead's diagnosis is added to it as data | The lead cannot leave out a finding, because it never writes the list |
-| New check states `not_run`, `environment_error`, `cancelled` and new check metadata | The existing states. `error` (a check could not start) already stops the job instead of counting as a pass; a cancelled check is never recorded. From milestone 2, a run with another command than the configured one counts as missing | No migration. A run is identified by its start time in the quality subject |
+| New check states `not_run`, `environment_error`, `cancelled` and new check metadata | The existing states. `error` (a check could not start) already stops the job instead of counting as a pass; a cancelled check is never recorded. A run with another command than the configured one counts as missing, and a commit that changes a script a check runs, or `.github/`, is pointed out to reviewers, auditor and owner | No migration. A run is identified by its start time in the quality subject |
 | `require_distinct_auditor_from_code_reviewer`, `review_dimensions`, `allow_release_blocked_pr` | Not built | The choice of the auditor already prefers somebody else than the code reviewer. Release limitations are shown to the owner at the push question, which is the place to decide them |
 | `/report` | Not built | `/status` and the final report already show it |
 | A separate `auditor.md` role prompt | The reviewer's role prompt and a new skill, `quality-audit` | One fixed contract for all independent reviewers |

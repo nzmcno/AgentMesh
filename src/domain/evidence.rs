@@ -2,6 +2,7 @@
 //! model and is checked before it is stored.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use super::{Agent, clip};
@@ -129,14 +130,9 @@ impl Review {
 
     /// Equal for two reviews that ask for the same things.
     pub fn fingerprint(&self) -> String {
-        let mut lines: Vec<String> = self
-            .findings
-            .iter()
-            .filter(|f| f.severity.blocks())
-            .map(|f| format!("{}|{}", f.path.as_deref().unwrap_or_default(), f.summary.trim().to_lowercase()))
-            .collect();
-        lines.sort();
-        super::hash(&lines.join("\n"))
+        // A set, as for an audit: the same finding twice is one problem.
+        let lines: BTreeSet<String> = self.findings.iter().filter(|f| f.severity.blocks()).map(Finding::key).collect();
+        super::hash(&lines.into_iter().collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -252,25 +248,22 @@ impl Audit {
         findings.chain(gaps).chain(open)
     }
 
-    /// Equal for two audits that ask for the same things.
-    pub fn fingerprint(&self) -> String {
-        let mut lines: Vec<String> = self
+    /// Equal for two audits that ask for the same things. `earlier` finds the
+    /// finding behind an id, so that a finding marked as still open equals the
+    /// same finding reported again.
+    pub fn fingerprint(&self, earlier: impl Fn(&str) -> Option<Finding>) -> String {
+        let open = self.prior_findings.iter().filter(|e| e.disposition == Disposition::StillOpen);
+        let lines: BTreeSet<String> = self
             .findings
             .iter()
             .filter(|f| f.severity.blocks())
-            .map(|f| format!("{}|{}", f.path.as_deref().unwrap_or_default(), f.summary.trim().to_lowercase()))
+            .map(Finding::key)
             .chain(
                 self.coverage.iter().filter(|c| c.status.blocks()).map(|c| format!("{}|{:?}", c.criterion, c.status)),
             )
-            .chain(
-                self.prior_findings
-                    .iter()
-                    .filter(|e| e.disposition == Disposition::StillOpen)
-                    .map(|e| format!("{}|open", e.id)),
-            )
+            .chain(open.map(|e| earlier(e.id.trim()).map_or_else(|| format!("{}|open", e.id), |f| f.key())))
             .collect();
-        lines.sort();
-        super::hash(&lines.join("\n"))
+        super::hash(&lines.into_iter().collect::<Vec<_>>().join("\n"))
     }
 
     /// What only a person or a real environment can still show, and what the
@@ -441,8 +434,9 @@ impl Report {
                 if a.coverage.is_empty() {
                     return Err("coverage must name every acceptance criterion of the plan".into());
                 }
-                if a.coverage.len() > MAX_ITEMS || a.prior_findings.len() > 2 * MAX_ITEMS {
-                    return Err(format!("at most {MAX_ITEMS} criteria and {} earlier findings", 2 * MAX_ITEMS));
+                // Every open finding of the job has to fit, also after many rounds.
+                if a.coverage.len() > MAX_ITEMS || a.prior_findings.len() > 10 * MAX_ITEMS {
+                    return Err(format!("at most {MAX_ITEMS} criteria and {} earlier findings", 10 * MAX_ITEMS));
                 }
                 let mut seen = std::collections::BTreeSet::new();
                 for c in &a.coverage {
@@ -560,6 +554,11 @@ impl Finding {
         };
         let fix = self.suggested_fix.as_deref().map(|f| format!(" Fix: {}", f.trim())).unwrap_or_default();
         format!("[{severity}]{place} {} Evidence: {}{fix}", self.summary.trim(), self.evidence.trim())
+    }
+
+    /// What makes two findings the same, whatever words their evidence uses.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.path.as_deref().unwrap_or_default(), self.summary.trim().to_lowercase())
     }
 }
 
@@ -744,13 +743,22 @@ mod tests {
 
     #[test]
     fn the_same_audit_has_the_same_fingerprint() {
+        let nothing = |_: &str| None;
         let one = audit("changes_requested", &["gap", "verified"], &["major"], &["still_open"]);
         let mut other = one.clone();
         other.coverage[0].evidence = "said differently".into();
         other.verification = "more".into();
-        assert_eq!(one.fingerprint(), other.fingerprint());
+        assert_eq!(one.fingerprint(nothing), other.fingerprint(nothing));
         other.coverage[1].status = Coverage::NotRun;
-        assert_ne!(one.fingerprint(), other.fingerprint());
+        assert_ne!(one.fingerprint(nothing), other.fingerprint(nothing));
+        // A finding marked as still open is the same as the finding reported again.
+        let first = audit("changes_requested", &["verified"], &["major"], &[]);
+        let marked = audit("changes_requested", &["verified"], &[], &["still_open"]);
+        let race = |id: &str| (id == "F-1").then(|| first.findings[0].clone());
+        assert_eq!(first.fingerprint(nothing), marked.fingerprint(race));
+        assert_ne!(first.fingerprint(nothing), marked.fingerprint(nothing));
+        let both = audit("changes_requested", &["verified"], &["major"], &["still_open"]);
+        assert_eq!(first.fingerprint(nothing), both.fingerprint(race), "reported again and marked open");
     }
 
     #[test]

@@ -117,6 +117,13 @@ commit is reviewed, checked and audited again. You cannot accept a blocking audi
 an author of the commit could do it. What only a person or a real environment can show is listed as not verified, in the
 question about the push, in the pull request and in the final report. Nothing is called ready for production.
 
+Every blocking finding gets an id such as `F-2`, and each audit has to say for every open one whether it is fixed, with
+evidence, or still open. Only an agent that did not write the commit can close one.
+
+A check counts only if it ran the command that is configured now; after you change one, open jobs run it again. If a
+commit changes a script that a check runs, what defines `make`, `npm`, `cargo` or `pytest`, or anything in `.github/`,
+reviewers, the auditor and you are told.
+
 ### How the agents talk to each other
 
 ```mermaid

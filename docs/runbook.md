@@ -156,7 +156,12 @@ you have not pushed are not part of a job, and without a connection a new job ca
 ## Checks
 
 A check may be a script of the project, such as `argv = ["./scripts/test.sh"]`. The path counts from the top folder of
-the commit that is checked. `check_sandbox` cannot be such a script, because agents could change it.
+the commit that is checked. `check_sandbox` cannot be such a script, because agents could change it. A job may change
+the script it is checked with, so such a change, and any change in `.github/`, is pointed out in the question about the
+push. Look at it in `/diff` before you approve.
+
+A run counts only for the command that is configured now. If you change `argv` or `check_sandbox` and restart, open
+jobs run their checks again.
 
 Each run gets a new folder with exactly the commit, and the folder is deleted afterwards; the output stays in
 `artifact_dir`. So everything is built from scratch. On a small computer, two variables in `check_env_pass` save time if

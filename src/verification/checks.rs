@@ -48,9 +48,71 @@ pub async fn run(
     Ok(runs)
 }
 
+/// The command a check runs as it is configured now, sandbox included. A run
+/// of another command, from before the configuration changed, shows nothing
+/// about what is asked now.
+pub fn command(project: &Project, name: &str) -> Option<Vec<String>> {
+    let check = project.commands.get(name)?;
+    Some(project.check_sandbox.iter().chain(&check.argv).cloned().collect())
+}
+
+/// Whether a recorded run is of the command configured now.
+pub fn is_current(project: &Project, run: &CheckRun) -> bool {
+    command(project, &run.name).is_some_and(|argv| argv == run.argv)
+}
+
+/// Changed files that the required checks or CI run, or that define what a
+/// common build tool does, so that a check could pass because of the change
+/// itself. Other files a check reads, such as the tests themselves, cannot be
+/// known here; reviewers and the auditor are told to look for them.
+pub fn run_by_checks<'f>(project: &Project, files: &'f [String]) -> Vec<&'f str> {
+    // A script can also be an argument, as in `bash ./scripts/test.sh`, or part
+    // of a line for a shell, as in `sh -c "./a.sh && make"`.
+    let tokens: Vec<&str> = project
+        .required_checks
+        .iter()
+        .filter_map(|name| project.commands.get(name))
+        .flat_map(|check| &check.argv)
+        .flat_map(|part| part.split(|c: char| c.is_whitespace() || ";&|()\"'=<>`".contains(c)))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let named: Vec<String> = tokens.iter().filter(|t| !t.starts_with('/')).filter_map(|t| inside(t)).collect();
+    let defined: Vec<&str> = tokens
+        .iter()
+        .flat_map(|token| match token.rsplit('/').next().unwrap_or(token) {
+            "make" => &["Makefile", "makefile", "GNUmakefile"][..],
+            "npm" | "npx" | "pnpm" | "yarn" | "bun" => &["package.json"][..],
+            "cargo" => &[".cargo/config.toml", ".cargo/config"][..],
+            "pytest" | "python" | "python3" | "tox" => &["conftest.py", "pytest.ini", "tox.ini"][..],
+            _ => &[][..],
+        })
+        .copied()
+        .collect();
+    let is_run = |file: &str| {
+        let conftest = file.rsplit('/').next() == Some("conftest.py") && defined.contains(&"conftest.py");
+        file.starts_with(".github/") || named.iter().any(|n| n == file) || defined.contains(&file) || conftest
+    };
+    files.iter().map(String::as_str).filter(|f| is_run(f)).collect()
+}
+
+/// A path inside the repository as Git writes it, or None if it leaves it.
+fn inside(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = vec![];
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 async fn one(project: &Project, name: &str, folder: &Path, sha: &str, out: &Path, groups: &Groups) -> Result<CheckRun> {
     let check = project.commands.get(name).with_context(|| format!("check {name} is not configured"))?;
-    let argv: Vec<String> = project.check_sandbox.iter().chain(&check.argv).cloned().collect();
+    let argv = command(project, name).with_context(|| format!("check {name} is not configured"))?;
     let started_ms = now_ms();
     let run = |result: &str, exit_code, output_file: Option<PathBuf>, tail: String| CheckRun {
         name: name.to_owned(),
@@ -131,6 +193,62 @@ pub fn fingerprint(runs: &[CheckRun], required: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_that_checks_run_are_found() {
+        let project = |argv: &str| -> Project {
+            let text =
+                format!("path = \"/srv/p\"\nrequired_checks = [\"t\"]\ncommands = {{ t = {{ argv = {argv} }} }}");
+            toml::from_str(&text).unwrap()
+        };
+        let files: Vec<String> = [
+            "src/a.rs",
+            "scripts/t.sh",
+            "t.sh",
+            ".github/workflows/ci.yml",
+            "Makefile",
+            "package.json",
+            ".cargo/config.toml",
+            "tests/conftest.py",
+            "scripts/other.sh",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let found = |argv: &str| run_by_checks(&project(argv), &files);
+        assert_eq!(found(r#"["./scripts/t.sh"]"#), ["scripts/t.sh", ".github/workflows/ci.yml"]);
+        assert_eq!(found(r#"["bash", "scripts/../scripts/t.sh"]"#), ["scripts/t.sh", ".github/workflows/ci.yml"]);
+        assert_eq!(found(r#"["sh", "-c", "./t.sh && echo ok"]"#), ["t.sh", ".github/workflows/ci.yml"]);
+        assert_eq!(found(r#"["make", "test"]"#), [".github/workflows/ci.yml", "Makefile"]);
+        assert_eq!(found(r#"["npm", "test"]"#), [".github/workflows/ci.yml", "package.json"]);
+        assert_eq!(found(r#"["cargo", "test"]"#), [".github/workflows/ci.yml", ".cargo/config.toml"]);
+        assert_eq!(found(r#"["python3", "-m", "pytest"]"#), [".github/workflows/ci.yml", "tests/conftest.py"]);
+        assert_eq!(found(r#"["../outside.sh"]"#), [".github/workflows/ci.yml"], "outside the repository");
+        assert_eq!(found(r#"["/usr/bin/true"]"#), [".github/workflows/ci.yml"]);
+    }
+
+    #[test]
+    fn only_a_run_of_the_configured_command_is_current() {
+        let mut project: Project =
+            toml::from_str("path = \"/srv/p\"\nrequired_checks = [\"t\"]\ncommands = { t = { argv = [\"make\"] } }")
+                .unwrap();
+        let run = |argv: &[&str]| CheckRun {
+            name: "t".into(),
+            sha: "a".into(),
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            result: "passed".into(),
+            exit_code: Some(0),
+            output_file: None,
+            tail: String::new(),
+            started_ms: 0,
+            ended_ms: 0,
+        };
+        assert!(is_current(&project, &run(&["make"])));
+        assert!(!is_current(&project, &run(&["make", "all"])));
+        project.check_sandbox = vec!["bwrap".into(), "--unshare-net".into()];
+        assert!(!is_current(&project, &run(&["make"])), "the sandbox is part of the command");
+        assert!(is_current(&project, &run(&["bwrap", "--unshare-net", "make"])));
+        assert!(!is_current(&project, &CheckRun { name: "gone".into(), ..run(&["make"]) }));
+    }
 
     #[test]
     fn the_tail_starts_with_a_whole_line() {
