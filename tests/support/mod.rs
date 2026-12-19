@@ -9,7 +9,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CHAT: i64 = -1_001_234_567_890;
@@ -367,8 +369,16 @@ impl Mesh {
 
     /// For a test that measures time: no other service runs meanwhile.
     pub fn alone(setup: Setup) -> Self {
-        let turn = Turn::Alone(MEASURING.write().unwrap_or_else(PoisonError::into_inner));
-        Self::build(setup, |_| {}, turn)
+        // Asking for the lock would stop all tests that start later until the
+        // slowest one before has ended. This one waits for a quiet moment.
+        let guard = loop {
+            match MEASURING.try_write() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        Self::build(setup, |_| {}, Turn::Alone(guard))
     }
 
     fn build(setup: Setup, prepare: impl FnOnce(&Self), turn: Turn) -> Self {
