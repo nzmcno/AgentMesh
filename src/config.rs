@@ -98,6 +98,9 @@ pub struct Orchestration {
     pub implementer_priority: Vec<Agent>,
     /// Who is asked first to review plans and code.
     pub reviewer_priority: Vec<Agent>,
+    /// Who is asked first to audit a supervised job. Without it, the same as
+    /// `reviewer_priority`.
+    pub auditor_priority: Option<Vec<Agent>>,
     pub default_mode: Mode,
     /// Jobs with a running turn. The others wait for their place.
     pub max_running_jobs: usize,
@@ -125,6 +128,7 @@ impl Default for Orchestration {
             lead_priority: vec![Claude, Codex, OpenCode, Agy],
             implementer_priority: vec![Codex, OpenCode, Claude, Agy],
             reviewer_priority: vec![Codex, Claude, OpenCode, Agy],
+            auditor_priority: None,
             default_mode: Mode::Full,
             max_running_jobs: 2,
             max_active_turns: 3,
@@ -241,6 +245,10 @@ pub struct Project {
     pub base_branch: String,
     #[serde(default = "local_only")]
     pub completion: Completion,
+    /// The mode of a new job of this project that names none. Without it,
+    /// `orchestration.default_mode`.
+    #[serde(default)]
+    pub default_mode: Option<Mode>,
     #[serde(default = "all_agents")]
     pub allowed_agents: Vec<Agent>,
     /// Names of `commands` that must pass before a job goes on.
@@ -370,6 +378,10 @@ impl Orchestration {
     pub fn cancel_grace(&self) -> Duration {
         Duration::from_secs(self.cancel_grace_seconds)
     }
+
+    pub fn auditors(&self) -> &[Agent] {
+        self.auditor_priority.as_deref().unwrap_or(&self.reviewer_priority)
+    }
 }
 
 impl Config {
@@ -437,6 +449,7 @@ impl Config {
             ("lead_priority", &o.lead_priority),
             ("implementer_priority", &o.implementer_priority),
             ("reviewer_priority", &o.reviewer_priority),
+            ("auditor_priority", o.auditor_priority.as_ref().unwrap_or(&vec![])),
         ] {
             let unique: BTreeSet<_> = list.iter().collect();
             ensure!(unique.len() == list.len(), "orchestration.{name} names an agent twice");

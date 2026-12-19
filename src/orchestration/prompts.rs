@@ -5,7 +5,7 @@ use anyhow::Result;
 use std::fmt::Write;
 
 use super::Engine;
-use crate::domain::evidence::{Plan, Report, Research, Review};
+use crate::domain::evidence::{Audit, Plan, Report, Research, Review};
 use crate::domain::{Access, Completion, Mode, Role, Stage, TaskState, clip, short};
 use crate::storage::jobs::Job;
 use crate::storage::records::{self, Artifact};
@@ -39,7 +39,7 @@ pub struct Prompt {
 pub fn contract(role: Role) -> &'static str {
     match role {
         Role::Lead => LEAD,
-        Role::Critic | Role::PlanReviewer | Role::CodeReviewer => REVIEWER,
+        Role::Critic | Role::PlanReviewer | Role::CodeReviewer | Role::QualityAuditor => REVIEWER,
         Role::Planner | Role::Implementer | Role::Tester | Role::Advisor => WORKER,
     }
 }
@@ -56,6 +56,7 @@ pub fn describe(a: &Artifact) -> String {
         records::PLAN => a.parse::<Plan>().map(|p| p.render()),
         records::RESEARCH => a.parse::<Research>().map(|r| r.render()),
         records::PLAN_REVIEW | records::CODE_REVIEW => a.parse::<Review>().map(|r| r.render()),
+        records::QUALITY_AUDIT => a.parse::<Audit>().map(|r| r.render()),
         _ => Ok(a.body.clone()),
     };
     text.unwrap_or_else(|_| a.body.clone())
@@ -70,6 +71,7 @@ pub fn wanted(job: &Job, task: &Task) -> Option<&'static str> {
         (Role::Lead, Stage::Pr) if task.origin == Origin::Workflow => Some("pr_text"),
         (Role::Planner, _) => Some("plan"),
         (Role::PlanReviewer | Role::CodeReviewer, _) => Some("review"),
+        (Role::QualityAuditor, _) => Some("audit"),
         _ => None,
     }
 }
@@ -110,6 +112,7 @@ impl Engine<'_> {
         if let Some(kind) = wanted(job, task) {
             let exact = match kind {
                 "review" => format!(" and reviewed \"{}\"", task.revision),
+                "audit" => format!(" and subject \"{}\"", task.revision),
                 _ => String::new(),
             };
             let shape = Report::example(kind);
@@ -141,7 +144,14 @@ impl Engine<'_> {
             (_, Completion::PrOnly) => "The job ends with a pull request.",
             (_, Completion::ManualMerge) => "The job ends with a merge that the owner approves.",
         };
-        let _ = write!(out, "\nMode {}. {way}\n\n## What the owner asked for\n\n{}\n", job.mode, job.brief.trim());
+        let audited = if job.mode == Mode::Supervised {
+            " Before that, an independent auditor checks the reviewed and tested commit against every acceptance \
+             criterion of the plan and the recorded evidence."
+        } else {
+            ""
+        };
+        let _ =
+            write!(out, "\nMode {}. {way}{audited}\n\n## What the owner asked for\n\n{}\n", job.mode, job.brief.trim());
         if !matches!(task.role, Role::Lead | Role::Advisor | Role::Tester) {
             return Ok(out);
         }
@@ -194,7 +204,10 @@ impl Engine<'_> {
         let with_plan = matches!(
             (task.role, task.stage),
             (Role::Lead, Stage::Plan | Stage::Repair | Stage::Pr)
-                | (Role::PlanReviewer | Role::Implementer | Role::CodeReviewer | Role::Tester, _)
+                | (
+                    Role::PlanReviewer | Role::Implementer | Role::CodeReviewer | Role::Tester | Role::QualityAuditor,
+                    _
+                )
         ) && (task.role != Role::Lead || task.origin == Origin::Workflow);
         if let Some(plan) = plan.filter(|_| with_plan) {
             add(format!("The current plan, {}", plan.subject), &plan.creator, &describe(&plan));
@@ -220,7 +233,7 @@ impl Engine<'_> {
                 add("Findings about an earlier commit".into(), &last.creator, &describe(last));
             }
         }
-        if matches!(task.role, Role::CodeReviewer | Role::Tester)
+        if matches!(task.role, Role::CodeReviewer | Role::Tester | Role::QualityAuditor)
             || (task.role == Role::Lead && task.stage == Stage::Pr)
         {
             if let Some(commit) = records::latest(self.c, job.id, records::COMMIT, job.head_sha.as_deref())? {
@@ -235,6 +248,9 @@ impl Engine<'_> {
             for run in records::checks_for(self.c, job.id, job.head_sha.as_deref().unwrap_or_default())? {
                 add(format!("Check {}", run.name), "runtime", &format!("{}\n{}", run.render(), clip(&run.tail, 1_500)));
             }
+        }
+        if task.role == Role::QualityAuditor {
+            self.audit_material(job, task, &mut add)?;
         }
         Ok(out)
     }

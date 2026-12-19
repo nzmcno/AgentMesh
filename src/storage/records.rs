@@ -14,6 +14,8 @@ use crate::domain::{ActionId, ActionState, Agent, Gate, GateState, JobId, Stage,
 pub const PLAN: &str = "plan";
 pub const PLAN_REVIEW: &str = "plan_review";
 pub const CODE_REVIEW: &str = "code_review";
+/// The quality audit of a commit and its evidence, in a supervised job.
+pub const QUALITY_AUDIT: &str = "quality_audit";
 pub const RESEARCH: &str = "research";
 pub const COMMIT: &str = "commit";
 /// Files a commit changes although the plan does not name them.

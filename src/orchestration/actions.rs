@@ -298,6 +298,7 @@ impl Engine<'_> {
                     && facts.push_approved
                     && facts.code_review == workflow::Reviewed::Passed
                     && facts.checks == workflow::Checked::Passed
+                    && workflow::quality_ok(&facts)
             }
             Action::Merge { sha } => job.head_sha.as_ref() == Some(sha) && workflow::go(&facts),
             _ => true,

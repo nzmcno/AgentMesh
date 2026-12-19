@@ -95,6 +95,7 @@ flowchart TB
 | `quick` | Nobody reviews the plan. You still approve it, unless the project has `quick_skips_plan_approval = true` |
 | `council` | Several agents plan without seeing each other and criticise the plans without names. The lead decides, and writes down what it did not follow |
 | `research` | Ends with a reviewed report. Nothing is changed |
+| `supervised` | Like `full`, and after the checks an independent quality auditor compares the commit with every acceptance criterion of the plan and with what the checks really recorded. Nothing is pushed and the job does not end before that audit has passed |
 
 ### Who does what
 
@@ -107,6 +108,14 @@ and only one agent at a time writes in a job.
 
 **A review by the author's own agent does not count as independent.** If nobody else can do it, you are asked whether
 that is enough.
+
+**In a supervised job the auditor** is the first agent of `auditor_priority` (else `reviewer_priority`) that neither
+wrote nor reviewed the commit. It works in a session of its own, reads the change, the plan with its numbered criteria
+(`AC-1`, `AC-2`, …), the review and the output of the checks, and hands in a status for every criterion. A gap, a run
+that is missing or a major finding is repaired like a finding of the review, within the same three rounds, and the new
+commit is reviewed, checked and audited again. You cannot accept a blocking audit; you can accept one only if nobody but
+an author of the commit could do it. What only a person or a real environment can show is listed as not verified, in the
+question about the push, in the pull request and in the final report. Nothing is called ready for production.
 
 ### How the agents talk to each other
 
@@ -236,7 +245,7 @@ Ask, correct or add something at any time.
 
 | In General | |
 |---|---|
-| `/new [project] <task>` | A new job. With `--quick`, `--council` or `--research` in front you choose the mode |
+| `/new [project] <task>` | A new job. With `--quick`, `--council`, `--research` or `--supervised` in front you choose the mode |
 | `/projects`, `/project <name>` | List them, or choose the one for new jobs |
 | `/jobs`, `/status J-5` | Where everything stands |
 | `/agents` | Which agents can work, and why not |
@@ -245,7 +254,7 @@ Ask, correct or add something at any time.
 
 | In a topic | |
 |---|---|
-| `/status`, `/plan`, `/diff`, `/tests`, `/review` | What there is so far |
+| `/status`, `/plan`, `/diff`, `/tests`, `/review`, `/audit` | What there is so far |
 | `/approve <code>`, `/reject <code> [why]` | Instead of the buttons. The code is in the question |
 | `/pause`, `/resume`, `/cancel`, `/retry` | `/cancel` ends the agent and everything it started. The folder stays |
 | `/lead <agent>`, `/mode <mode>` | Another lead, or another mode before anything is changed |

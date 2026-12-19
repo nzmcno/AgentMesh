@@ -125,7 +125,9 @@ Use a test repository with branch protection and a small CI. Go through this onc
 |---|---|
 | *no agent can lead this job* | `/agents` shows why. Sign in on the host, or wait for the limit, then `/retry` |
 | *It left unfinished changes on …*, with three buttons | An agent was interrupted while it wrote. Go on from there, or discard what it left |
-| *still not right after 3 rounds of repairs*, or *the same problem came back* | Read `/tests` and `/review`, write what should be done, then `/retry` for one more round |
+| *still not right after 3 rounds of repairs*, or *the same problem came back* | Read `/tests`, `/review` and in a supervised job `/audit`, write what should be done, then `/retry` for one more round. A blocking audit cannot be accepted: if the plan asks for the wrong thing, tell the lead, which can go back to the plan |
+| *no agent can audit this* | `/agents` shows why. Sign in on the host, or wait for the limit, then `/retry` |
+| *Only Codex could audit this, and Codex wrote part of it* | Accept the audit, or `🔁 Another round` to ask again once another agent can work |
 | *it has used its 60 agent turns* | `/retry` gives it 30 more |
 | *you did not answer in time* | `/retry` asks again. An approval also ends after `approval_hours` if it was not used until then. A question of the lead goes back to it, and it decides as far as it may |
 | something about GitHub, such as a conflict or a rule | Solve it on GitHub, then `/retry` |

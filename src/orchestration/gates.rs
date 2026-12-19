@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::{Effect, Engine, actions::Action, prompts};
 use crate::domain::evidence::Review;
+use crate::domain::workflow::audit_required;
 use crate::domain::{
     Agent, Completion, Gate, GateState, JobId, JobState, Stage, TaskId, TaskState, clip, millis, now_ms, short,
 };
@@ -30,18 +31,25 @@ impl Engine<'_> {
     /// What an approval of `gate` would be about right now. An approval counts
     /// only for the very same value.
     pub(super) fn target(&self, job: &Job, gate: Gate) -> Result<Option<Value>> {
+        // In a supervised job, also the evidence the audit saw.
+        let audit = if audit_required(job.mode) { self.quality_subject(job)? } else { None };
         let change = |job: &Job| -> Option<Value> {
             let project = self.project(job)?;
-            Some(json!({
+            let mut target = json!({
                 "sha": job.head_sha.as_ref()?, "branch": job.branch(), "base": project.base_branch,
                 "repo": project.github.as_ref()?,
-            }))
+            });
+            if let Some(subject) = &audit {
+                target["audit"] = json!(subject);
+            }
+            Some(target)
         };
         Ok(match gate {
             Gate::Plan => {
                 let plan = records::latest(self.c, job.id, job.plan_kind(), Some(&job.plan_subject()))?;
                 plan.map(|p| json!({ "plan": p.subject, "hash": p.hash }))
             }
+            Gate::Review if job.stage == Stage::QualityAudit => self.quality_subject(job)?.map(|s| audit_target(&s)),
             Gate::Review => {
                 let on_plan = matches!(job.stage, Stage::Plan | Stage::PlanReview);
                 let subject = if on_plan { Some(job.plan_subject()) } else { job.head_sha.clone() };
@@ -139,6 +147,7 @@ impl Engine<'_> {
         self.close_gates(job, &[gate])?;
         let text = match gate {
             Gate::Plan => format!("Approve {}? Nothing is changed before that.", job.plan_subject()),
+            Gate::Review if job.stage == Stage::QualityAudit => self.audit_question(job)?,
             Gate::Review => self.review_question(job)?,
             Gate::PushPr => self.push_question(job)?,
             Gate::Merge => self.merge_question(job)?,
@@ -500,6 +509,12 @@ pub(super) enum Want {
 
 pub(super) fn review_target(subject: &str) -> Value {
     json!({ "review": subject })
+}
+
+/// Accepting an audit is something else than accepting a review, so the one
+/// never counts for the other.
+pub(super) fn audit_target(subject: &str) -> Value {
+    json!({ "audit": subject })
 }
 
 /// Gates that belong to one step of the workflow.

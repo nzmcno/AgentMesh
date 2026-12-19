@@ -9,6 +9,7 @@ pub mod coordinator;
 mod gates;
 mod owner;
 pub mod prompts;
+mod quality;
 #[cfg(test)]
 mod tests;
 mod turns;

@@ -2,6 +2,13 @@
 
 What a user notices. The section of a version is also the text of its release. There every line break shows, so a paragraph is one line here.
 
+## Unreleased
+
+- A new mode, `supervised` (`/new --supervised`, `/mode supervised`, or `default_mode` for a project or for all): after the checks, an independent quality auditor compares the commit with every acceptance criterion of the plan and with what the checks recorded. Nothing is pushed and the job does not end before the audit has passed. What it finds is repaired like a finding of the code review. See [ADR 0002](docs/adr/0002-supervised-workflow.md).
+- `/audit` shows the audit of the current commit.
+- `auditor_priority` chooses who audits; without it, `reviewer_priority`.
+- The other modes work as before.
+
 ## 0.2.0
 
 The first version with programs to download, for macOS and Linux, each for ARM and x86-64.

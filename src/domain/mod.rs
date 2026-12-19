@@ -164,6 +164,8 @@ text_enum!(Stage {
     Implement = "implement",
     CodeReview = "code_review",
     Test = "test",
+    /// An independent look at the commit and its evidence, after the checks.
+    QualityAudit = "quality_audit",
     Repair = "repair",
     Pr = "pr",
     Ci = "ci",
@@ -176,6 +178,8 @@ text_enum!(Mode {
     Full = "full",
     Council = "council",
     Research = "research",
+    /// Like full, and the tested commit is audited before anything follows.
+    Supervised = "supervised",
 });
 
 text_enum!(
@@ -225,6 +229,8 @@ text_enum!(Role {
     CodeReviewer = "code_reviewer",
     Tester = "tester",
     Advisor = "advisor",
+    /// Audits a tested commit against the plan and the recorded evidence.
+    QualityAuditor = "quality_auditor",
 });
 
 impl Role {
@@ -239,6 +245,7 @@ impl Role {
             Role::CodeReviewer => "Code reviewer",
             Role::Tester => "Tester",
             Role::Advisor => "Advisor",
+            Role::QualityAuditor => "Quality auditor",
         }
     }
 
@@ -247,6 +254,8 @@ impl Role {
             Role::Lead => Lane::Lead,
             Role::Implementer => Lane::Work,
             Role::PlanReviewer | Role::CodeReviewer => Lane::Review,
+            // Not the session in which the same agent may have approved the code.
+            Role::QualityAuditor => Lane::Audit,
             Role::Planner | Role::Critic | Role::Tester | Role::Advisor => Lane::Advice,
         }
     }
@@ -259,6 +268,7 @@ text_enum!(
         Lead = "lead",
         Work = "work",
         Review = "review",
+        Audit = "audit",
         Advice = "advice",
     }
 );

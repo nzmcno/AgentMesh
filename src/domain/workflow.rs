@@ -40,6 +40,9 @@ pub struct Facts {
     pub committed: bool,
     pub code_review: Reviewed,
     pub checks: Checked,
+    /// The quality audit of the current commit and its evidence. Only a
+    /// supervised job needs one.
+    pub audit: Reviewed,
     pub push_approved: bool,
     /// A pull request exists whose head is the current commit.
     pub pr_open: bool,
@@ -95,9 +98,19 @@ pub fn next(f: &Facts) -> Next {
             Checked::Failed => repair,
             // Only a review of this very commit counts, also for the way back.
             Checked::Passed if f.code_review != Reviewed::Passed => Next::Enter(Stage::CodeReview),
-            Checked::Passed if f.completion == Completion::LocalOnly => Next::Enter(Stage::Report),
-            Checked::Passed if !f.push_approved => Next::Ask(Gate::PushPr),
-            Checked::Passed => Next::Enter(Stage::Pr),
+            Checked::Passed if !quality_ok(f) => Next::Enter(Stage::QualityAudit),
+            Checked::Passed => verified(f),
+        },
+        // An audit is about a reviewed and tested commit, or about nothing.
+        Stage::QualityAudit if f.code_review != Reviewed::Passed => Next::Enter(Stage::CodeReview),
+        Stage::QualityAudit if f.checks != Checked::Passed => Next::Enter(Stage::Test),
+        Stage::QualityAudit if !audit_required(f.mode) => verified(f),
+        Stage::QualityAudit => match f.audit {
+            Reviewed::Missing => Next::Wait,
+            Reviewed::Blocking => repair,
+            // The owner may accept who audited, never what was found.
+            Reviewed::WeakPass => Next::Ask(Gate::Review),
+            Reviewed::Passed => verified(f),
         },
         Stage::Pr if !f.pr_open => Next::Wait,
         Stage::Pr => Next::Enter(Stage::Ci),
@@ -108,6 +121,7 @@ pub fn next(f: &Facts) -> Next {
             // Both may have changed since the push, and GitHub knows of neither.
             Checked::Passed if f.code_review != Reviewed::Passed => Next::Enter(Stage::CodeReview),
             Checked::Passed if f.checks != Checked::Passed => Next::Enter(Stage::Test),
+            Checked::Passed if !quality_ok(f) => Next::Enter(Stage::QualityAudit),
             Checked::Passed if f.completion != Completion::ManualMerge => Next::Enter(Stage::Report),
             Checked::Passed if !f.plan_approved => Next::Ask(Gate::Plan),
             Checked::Passed if !f.push_approved => Next::Enter(Stage::Test),
@@ -130,6 +144,31 @@ fn approved_plan(f: &Facts) -> Next {
     if f.plan_approved { Next::Enter(Stage::Implement) } else { Next::Ask(Gate::Plan) }
 }
 
+/// Everything that has to hold for this commit before it leaves the computer
+/// holds.
+fn verified(f: &Facts) -> Next {
+    if f.completion == Completion::LocalOnly {
+        Next::Enter(Stage::Report)
+    } else if !f.push_approved {
+        Next::Ask(Gate::PushPr)
+    } else {
+        Next::Enter(Stage::Pr)
+    }
+}
+
+/// Whether a job of this mode needs a quality audit of its commit.
+pub fn audit_required(mode: Mode) -> bool {
+    match mode {
+        Mode::Supervised => true,
+        Mode::Quick | Mode::Full | Mode::Council | Mode::Research => false,
+    }
+}
+
+/// The audit is not needed, or it passed for the current commit.
+pub fn quality_ok(f: &Facts) -> bool {
+    !audit_required(f.mode) || f.audit == Reviewed::Passed
+}
+
 /// The merge gate. Everything has to hold for the same commit at once.
 pub fn go(f: &Facts) -> bool {
     f.completion == Completion::ManualMerge
@@ -138,6 +177,7 @@ pub fn go(f: &Facts) -> bool {
         && f.committed
         && f.code_review == Reviewed::Passed
         && f.checks == Checked::Passed
+        && quality_ok(f)
         && f.push_approved
         && f.pr_open
         && f.ci == Checked::Passed
@@ -161,6 +201,7 @@ mod tests {
             committed: false,
             code_review: Reviewed::Missing,
             checks: Checked::Missing,
+            audit: Reviewed::Missing,
             push_approved: false,
             pr_open: false,
             ci: Checked::Missing,
@@ -272,6 +313,64 @@ mod tests {
         assert_eq!(walk(&mut f), Next::Finish(Outcome::PrReady));
     }
 
+    #[test]
+    fn a_supervised_job_is_audited_before_anything_follows() {
+        let mut f = Facts { mode: Mode::Supervised, ..facts() };
+        f.planned = true;
+        assert_eq!((walk(&mut f), f.stage), (Next::Wait, Stage::PlanReview), "the plan is reviewed as in full");
+        f.plan_review = Reviewed::Passed;
+        f.plan_approved = true;
+        f.committed = true;
+        f.code_review = Reviewed::Passed;
+        assert_eq!((walk(&mut f), f.stage), (Next::Wait, Stage::Test));
+        f.checks = Checked::Passed;
+        assert_eq!((walk(&mut f), f.stage), (Next::Wait, Stage::QualityAudit));
+        f.audit = Reviewed::WeakPass;
+        assert_eq!(walk(&mut f), Next::Ask(Gate::Review));
+        f.audit = Reviewed::Blocking;
+        assert_eq!(next(&f), Next::Enter(Stage::Repair));
+        f.repairs_left = false;
+        assert_eq!(next(&f), Next::Stop(Stopped::TooManyRepairs), "nobody can accept a blocking audit");
+        f.audit = Reviewed::Passed;
+        assert_eq!(walk(&mut f), Next::Ask(Gate::PushPr));
+        f.push_approved = true;
+        f.pr_open = true;
+        f.ci = Checked::Passed;
+        f.merge_approved = true;
+        f.stage = Stage::Ci;
+        assert_eq!(next(&f), Next::Enter(Stage::Merge));
+        for (stale, expected) in [
+            (Facts { audit: Reviewed::Missing, ..f }, Next::Enter(Stage::QualityAudit)),
+            (Facts { audit: Reviewed::WeakPass, ..f }, Next::Enter(Stage::QualityAudit)),
+        ] {
+            assert_eq!(next(&stale), expected, "{stale:?}");
+            assert!(!go(&stale));
+        }
+        for completion in [Completion::LocalOnly, Completion::PrOnly] {
+            let done = Facts { stage: Stage::QualityAudit, completion, ..f };
+            assert_eq!(next(&Facts { audit: Reviewed::Missing, ..done }), Next::Wait, "{completion}");
+        }
+        let local = Facts { stage: Stage::Test, completion: Completion::LocalOnly, ..f };
+        assert_eq!(next(&Facts { audit: Reviewed::Missing, ..local }), Next::Enter(Stage::QualityAudit));
+        assert_eq!(next(&Facts { stage: Stage::QualityAudit, ..local }), Next::Enter(Stage::Report));
+    }
+
+    #[test]
+    fn other_modes_need_no_audit() {
+        for mode in [Mode::Quick, Mode::Full, Mode::Council] {
+            let f = Facts {
+                stage: Stage::Test,
+                mode,
+                completion: Completion::LocalOnly,
+                code_review: Reviewed::Passed,
+                checks: Checked::Passed,
+                ..facts()
+            };
+            assert_eq!(next(&f), Next::Enter(Stage::Report), "{mode}");
+            assert_eq!(next(&Facts { stage: Stage::QualityAudit, ..f }), Next::Enter(Stage::Report));
+        }
+    }
+
     fn any_facts() -> impl Strategy<Value = Facts> {
         let reviewed = || {
             prop_oneof![
@@ -287,8 +386,8 @@ mod tests {
             proptest::sample::select(Mode::ALL),
             proptest::sample::select(Completion::ALL),
         );
-        (places, reviewed(), reviewed(), checked(), checked(), any::<[bool; 9]>()).prop_map(
-            |((stage, mode, completion), plan_review, code_review, checks, ci, b)| Facts {
+        (places, (reviewed(), reviewed(), reviewed()), checked(), checked(), any::<[bool; 9]>()).prop_map(
+            |((stage, mode, completion), (plan_review, code_review, audit), checks, ci, b)| Facts {
                 stage,
                 mode,
                 completion,
@@ -298,6 +397,7 @@ mod tests {
                 committed: b[2],
                 code_review,
                 checks,
+                audit,
                 push_approved: b[3],
                 pr_open: b[4],
                 ci,
@@ -318,14 +418,29 @@ mod tests {
                 Next::Enter(Stage::Test) if f.stage != Stage::Ci => prop_assert!(f.code_review == Reviewed::Passed),
                 Next::Enter(Stage::Pr) => prop_assert!(
                     f.push_approved && f.checks == Checked::Passed && f.code_review == Reviewed::Passed
-                        && f.completion != Completion::LocalOnly
+                        && quality_ok(&f) && f.completion != Completion::LocalOnly
                 ),
                 Next::Enter(Stage::Merge) => prop_assert!(go(&f)),
                 Next::Enter(Stage::Report) if f.stage == Stage::Merge => prop_assert!(f.merged),
                 Next::Enter(Stage::Report) if f.stage == Stage::Ci => prop_assert!(
                     f.ci == Checked::Passed && f.checks == Checked::Passed && f.code_review == Reviewed::Passed
+                        && quality_ok(&f)
                 ),
-                Next::Ask(Gate::Merge) => prop_assert!(f.ci == Checked::Passed && f.completion == Completion::ManualMerge),
+                // Whatever the completion: a supervised job never ends untested
+                // or unaudited.
+                Next::Enter(Stage::Report) if matches!(f.stage, Stage::Test | Stage::QualityAudit) => prop_assert!(
+                    f.checks == Checked::Passed && f.code_review == Reviewed::Passed && quality_ok(&f)
+                ),
+                Next::Ask(Gate::PushPr) => prop_assert!(
+                    f.checks == Checked::Passed && f.code_review == Reviewed::Passed && quality_ok(&f)
+                ),
+                Next::Ask(Gate::Merge) => prop_assert!(
+                    f.ci == Checked::Passed && f.completion == Completion::ManualMerge && quality_ok(&f)
+                ),
+                // The owner is asked about who audited, never about what was found.
+                Next::Ask(Gate::Review) if f.stage == Stage::QualityAudit => prop_assert!(
+                    f.audit == Reviewed::WeakPass && audit_required(f.mode)
+                ),
                 _ => {}
             }
         }

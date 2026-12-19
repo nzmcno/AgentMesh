@@ -4,7 +4,8 @@ use anyhow::Result;
 use std::fmt::Write;
 
 use super::{Engine, prompts};
-use crate::domain::evidence::{Plan, PrText, Report, Research, Review, Severity};
+use crate::domain::evidence::{Audit, Coverage, Plan, PrText, Report, Research, Review, Severity};
+use crate::domain::workflow::audit_required;
 use crate::domain::{Agent, JobId, JobState, Mode, Outcome, TaskState, clip, short};
 use crate::policy;
 use crate::redact::redact;
@@ -16,7 +17,7 @@ use crate::verification::checks;
 pub(super) const HELP_GENERAL: &str = "\
 Write here what you want done, and it gets a topic of its own.
 
-/new [project] <task> - the same; --quick, --council or --research choose the mode
+/new [project] <task> - the same; --quick, --council, --research or --supervised choose the mode
 /projects, /project <name> - list, or choose the one for new jobs
 /jobs, /status [J-5] - where everything stands
 /agents - which agents can work, and why not
@@ -27,11 +28,11 @@ Commands for a job also work here with its number first, such as /cancel J-5";
 const HELP_JOB: &str = "\
 Write here to talk to the lead, or to one agent with @codex or /ask codex.
 
-/status, /plan, /diff, /tests, /review - what there is
+/status, /plan, /diff, /tests, /review, /audit - what there is
 /approve <code>, /reject <code> [why] - if you do not want to use the buttons
 /pause, /resume, /cancel, /retry
 /lead <agent> - another lead, after the current turn
-/mode quick|full|council|research - before anything is changed
+/mode quick|full|council|research|supervised - before anything is changed
 /skill <name> - let the lead use a skill
 /close - close the topic of a finished job
 /new <task> - a new job with a topic of its own";
@@ -188,6 +189,18 @@ impl Engine<'_> {
         Ok(format!("{}{age}\n\n{}", by(&last), prompts::describe(&last)))
     }
 
+    pub(super) fn audit_text(&self, job: &Job) -> Result<String> {
+        if !audit_required(job.mode) {
+            return Ok(format!(
+                "A job in mode {} has no quality audit. /mode supervised, before anything is implemented, adds one.",
+                job.mode
+            ));
+        }
+        let Some((last, current)) = self.last_audit(job)? else { return Ok("Nothing was audited yet.".into()) };
+        let age = if current { "" } else { " (of earlier evidence, so it does not count any more)" };
+        Ok(format!("{}{age}\n\n{}", by(&last), prompts::describe(&last)))
+    }
+
     /// Title and text for the pull request, as an agent wrote them.
     pub(super) fn pr_words(&self, job: &Job) -> Result<(String, String)> {
         let written = records::latest(self.c, job.id, records::PR_TEXT, job.head_sha.as_deref())?;
@@ -230,6 +243,9 @@ impl Engine<'_> {
         for run in records::checks_for(self.c, job.id, sha)?.iter().filter(|r| r.name != checks::CREDENTIALS) {
             let _ = writeln!(out, "Check {}", run.render());
         }
+        if audit_required(job.mode) {
+            out.push_str(&self.audit_evidence(job)?);
+        }
         if let Some(extra) = records::latest(self.c, job.id, records::EXTRA, Some(sha))? {
             let _ = writeln!(out, "⚠️ Also changed, but not named in the plan: {}", extra.body.replace('\n', ", "));
         }
@@ -237,6 +253,28 @@ impl Engine<'_> {
             out.push_str("No checks are configured for this project.\n");
         }
         Ok(out.trim_end().to_owned())
+    }
+
+    /// The audit of the current commit in a few lines, with what nobody here
+    /// could verify. Parts of it are published with the pull request.
+    fn audit_evidence(&self, job: &Job) -> Result<String> {
+        let Some((last, true)) = self.last_audit(job)? else {
+            return Ok("Quality audit: not done for this commit\n".into());
+        };
+        let audit: Audit = last.parse()?;
+        let verdict = if audit.passes() { "passed" } else { "has findings" };
+        let verified = audit.coverage.iter().filter(|c| c.status == Coverage::Verified).count();
+        let mut out = format!(
+            "Quality audit: {verdict}, {verified} of {} criteria verified, {}\n",
+            audit.coverage.len(),
+            by(&last)
+        );
+        let missing = audit.not_verified();
+        if !missing.is_empty() {
+            let lines: Vec<String> = missing.iter().take(10).map(|l| policy::visible(&clip(l, 300))).collect();
+            let _ = writeln!(out, "Not verified here:\n- {}", lines.join("\n- "));
+        }
+        Ok(out)
     }
 
     /// The last message of a job. Written by the runtime, not by a model.
@@ -287,6 +325,9 @@ impl Engine<'_> {
             let left: Vec<String> = left.iter().take(10).map(|l| clip(l, 300)).collect();
             let _ = write!(out, "\n\nStill worth knowing:\n- {}", left.join("\n- "));
         }
+        if audit_required(job.mode) {
+            out.push_str("\n\nWhether it is ready for production was not assessed: a merge is not a deployment.");
+        }
         Ok(out)
     }
 
@@ -298,6 +339,7 @@ impl Engine<'_> {
 
 fn by(review: &Artifact) -> String {
     let who = records::creator(review).map_or("somebody", Agent::label);
-    let kind = if review.independent { "independent" } else { "not independent: it reviewed its own work" };
+    let kind =
+        if review.independent { "independent" } else { "not independent: its agent wrote part of what it judged" };
     format!("by {who} ({kind})")
 }

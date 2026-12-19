@@ -1,6 +1,7 @@
 //! Whole jobs on an in-memory database. The test plays everything outside:
 //! Telegram, the agents, Git and GitHub.
 
+mod supervised;
 mod trouble;
 mod walk;
 
@@ -14,6 +15,7 @@ use super::{Effect, Engine, Env, Inbound, Prepared, Press, Start};
 use crate::agents::health::Health;
 use crate::agents::{ErrorKind, TurnError};
 use crate::config;
+use crate::domain::evidence::criterion_id;
 use crate::domain::{Access, Agent, Gate, JobId, JobState, Mode, Outcome, Role, Stage, TaskId, TaskState, now_ms};
 use crate::policy::{CANCEL, CHANGE, ENOUGH, NO, YES};
 use crate::skills::Shelf;
@@ -325,6 +327,37 @@ fn review(subject: &str, major: &[&str]) -> String {
         .collect();
     let verdict = if major.is_empty() { "approved" } else { "changes_requested" };
     block("review", json!({ "reviewed": subject, "verdict": verdict, "findings": findings }))
+}
+
+/// A reply with an audit of `subject`: one status per criterion, and major
+/// findings.
+fn audit(subject: &str, statuses: &[&str], major: &[&str]) -> String {
+    audit_with(subject, statuses, major, &[])
+}
+
+fn audit_with(subject: &str, statuses: &[&str], major: &[&str], earlier: &[(&str, &str)]) -> String {
+    let coverage: Vec<Value> = statuses
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({ "criterion": criterion_id(i), "status": s, "evidence": "tests/a.rs:3 shows it" }))
+        .collect();
+    let findings: Vec<Value> = major
+        .iter()
+        .map(|m| json!({ "severity": "major", "path": "a.rs", "line": 2, "summary": m, "evidence": "line 2" }))
+        .collect();
+    let prior: Vec<Value> = earlier
+        .iter()
+        .map(|(id, d)| json!({ "id": id, "disposition": d, "evidence": "a.rs:2 now checks it" }))
+        .collect();
+    let blocks = !major.is_empty()
+        || statuses.iter().any(|s| ["gap", "not_run"].contains(s))
+        || earlier.iter().any(|(_, d)| *d == "still_open");
+    let verdict = if blocks { "changes_requested" } else { "approved" };
+    let fields = json!({
+        "subject": subject, "verdict": verdict, "coverage": coverage, "findings": findings,
+        "prior_findings": prior, "verification": "Read the diff and the output of the checks.",
+    });
+    block("audit", fields)
 }
 
 // ---- the way of a job ------------------------------------------------------------------

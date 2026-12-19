@@ -3,6 +3,7 @@
 //! place good agents and an owner who answers can bring it to its end.
 
 use super::*;
+use crate::domain::evidence::Audit;
 use crate::orchestration::prompts;
 use crate::policy;
 use crate::storage::jobs::Topic;
@@ -28,7 +29,7 @@ impl Chance {
     }
 }
 
-const JOBS: [&str; 7] = [
+const JOBS: [&str; 9] = [
     "Fix it",
     "Fix it",
     "/new --quick Fix it",
@@ -36,9 +37,11 @@ const JOBS: [&str; 7] = [
     "/new --council Fix it",
     "/new --council Fix it",
     "/new --research Why?",
+    "/new --supervised Fix it",
+    "/new --supervised Fix it",
 ];
 
-const WORDS: [&str; 16] = [
+const WORDS: [&str; 18] = [
     "/pause",
     "/resume",
     "/resume",
@@ -50,6 +53,8 @@ const WORDS: [&str; 16] = [
     "/mode quick",
     "/mode full",
     "/mode council",
+    "/mode supervised",
+    "/audit",
     "Use the other table",
     "Why?",
     "@opencode Is that safe?",
@@ -71,11 +76,19 @@ impl World {
         assert!(writers <= 1, "two write at once");
     }
 
+    /// As many statuses as the plan has criteria.
+    fn coverage(&self, task: &Task, status: &'static str) -> Vec<&'static str> {
+        let job = self.load(task.job);
+        let criteria = self.engine(|e| e.criteria(&job)).0;
+        vec![status; criteria.len()]
+    }
+
     fn good_reply(&self, task: &Task) -> String {
         match prompts::wanted(&self.load(task.job), task) {
             Some("plan") => plan("Do it"),
             Some("research") => research(),
             Some("review") => review(&task.revision, &[]),
+            Some("audit") => audit(&task.revision, &self.coverage(task, "verified"), &[]),
             Some("pr_text") => block("pr_text", json!({ "title": "Fix it", "body": "Why" })),
             _ => "Done.".into(),
         }
@@ -104,6 +117,10 @@ impl World {
             7 if task.role == Role::CodeReviewer || task.role == Role::PlanReviewer => {
                 Ok(review(&task.revision, &[&format!("a race {}", chance.below(3))]))
             }
+            7 if task.role == Role::QualityAuditor => {
+                let status = *chance.of(&["gap", "not_run", "verified"]);
+                Ok(audit(&task.revision, &self.coverage(&task, status), &[&format!("a race {}", chance.below(3))]))
+            }
             7 => fails(ErrorKind::Crashed),
             8 => fails(ErrorKind::Crashed),
             9 => fails(ErrorKind::Auth),
@@ -125,9 +142,29 @@ impl World {
         self.engine(|e| e.turn_ended(task.id, now_ms(), result, &traces));
     }
 
+    /// Read from what is stored, not from the engine: a supervised job has a
+    /// passing audit of exactly its current evidence, and nothing against it.
+    fn assert_audited(&self, job: &Job, what: &str) {
+        if job.mode != Mode::Supervised {
+            return;
+        }
+        let subject = self.engine(|e| e.quality_subject(job)).0.expect("a commit");
+        let audits = records::artifacts(&self.c, job.id, records::QUALITY_AUDIT).unwrap();
+        let of_it: Vec<Audit> = audits.iter().filter(|a| a.subject == subject).map(|a| a.parse().unwrap()).collect();
+        assert!(
+            !of_it.is_empty() && of_it.iter().all(Audit::passes),
+            "{what} without a passing audit of {subject}\n{}",
+            self.story(job.id)
+        );
+    }
+
     fn end_actions(&mut self, chance: &mut Chance, is_good: bool) {
         for order in self.orders() {
-            let head = self.load(order.job).visible_sha().unwrap_or_default().to_owned();
+            let job = self.load(order.job);
+            if matches!(order.action, Action::OpenPr { .. } | Action::Merge { .. }) {
+                self.assert_audited(&job, "published");
+            }
+            let head = job.visible_sha().unwrap_or_default().to_owned();
             if let Action::Merge { sha } = &order.action {
                 let sql =
                     "SELECT count(*) FROM approvals WHERE gate = 'merge' AND state = 'approved' AND target LIKE ?1";
@@ -261,6 +298,9 @@ impl World {
         for _ in 0..300 {
             let job = self.load(id);
             match job.state {
+                JobState::Done if job.outcome == Some(Outcome::LocalComplete) => {
+                    return self.assert_audited(&job, "ended");
+                }
                 JobState::Done | JobState::Cancelled => return,
                 _ if job.thread_id.is_none() => {
                     self.write_to(id, "/retry");

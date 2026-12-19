@@ -9,7 +9,7 @@ use super::{Effect, Engine, actions::Action, folder, prompts};
 use crate::agents::health::login_hint;
 use crate::agents::{ErrorKind, TurnError};
 use crate::domain::evidence::Report;
-use crate::domain::{Access, Agent, Gate, JobState, Role, Stage, TaskId, TaskState, clip, hash, new_id, now_ms};
+use crate::domain::{Access, Agent, Gate, JobState, Role, Stage, TaskId, TaskState, clip, hash, new_id, now_ms, short};
 use crate::messaging::tools::{Call, read_reply};
 use crate::sessions::WorkerKey;
 use crate::skills;
@@ -420,7 +420,18 @@ impl Engine<'_> {
                 let authors = self.authors_of(job, &task.revision)?;
                 (kind, body(serde_json::to_value(r)?), !authors.contains(&task.agent))
             }
-            Report::Plan(_) | Report::Research(_) | Report::Work(_) => return Ok(()),
+            // Only the audit the workflow asked for is evidence.
+            Report::Audit(a) if task.role == Role::QualityAuditor && task.origin == Origin::Workflow => {
+                // What it has to cover may have changed during the turn.
+                if let Err(why) = self.fits(job, task, a)? {
+                    self.note(job, "audit_refused", &why)?;
+                    let sha = short(&task.revision);
+                    return self.say(job, &format!("The audit of {sha} no longer fits and does not count: {why}"));
+                }
+                let authors = tasks::authors(self.c, job.id)?;
+                (records::QUALITY_AUDIT, body(serde_json::to_value(a)?), !authors.contains(&task.agent))
+            }
+            Report::Plan(_) | Report::Research(_) | Report::Work(_) | Report::Audit(_) => return Ok(()),
         };
         let new = NewArtifact {
             job: job.id,
@@ -512,6 +523,7 @@ impl Engine<'_> {
             Role::PlanReviewer | Role::CodeReviewer => {
                 self.reviewer(job, &task.revision, Some(task.agent))?.filter(|a| fits(a))
             }
+            Role::QualityAuditor => self.auditor(job, Some(task.agent))?.filter(|a| fits(a)),
             // The owner asked this one, and a council lives from different heads.
             Role::Advisor if task.origin == Origin::Owner => None,
             Role::Planner | Role::Critic | Role::Lead => None,

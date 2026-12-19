@@ -140,6 +140,158 @@ impl Review {
     }
 }
 
+/// How far one acceptance criterion is shown, in the eyes of an auditor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Coverage {
+    /// Evidence that the auditor looked at shows it.
+    Verified,
+    /// What should show it does not, or does not really test it.
+    Gap,
+    /// It needs something that was not run.
+    NotRun,
+    /// Only a person, a provider or a real environment can show it.
+    ExternalPending,
+    /// The approved plan makes it moot; the evidence says why.
+    NotApplicable,
+}
+
+impl Coverage {
+    /// Has to be repaired before the job goes on.
+    pub fn blocks(self) -> bool {
+        matches!(self, Coverage::Gap | Coverage::NotRun)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Coverage::Verified => "verified",
+            Coverage::Gap => "gap",
+            Coverage::NotRun => "not run",
+            Coverage::ExternalPending => "not verified here",
+            Coverage::NotApplicable => "not applicable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Covered {
+    /// `AC-1` for the first acceptance criterion of the plan, and so on.
+    pub criterion: String,
+    pub status: Coverage,
+    /// What shows it, or what is missing.
+    pub evidence: String,
+    /// Required checks of the runtime that show it. Only checks that passed
+    /// on the audited commit may be named.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+/// What became of a blocking finding of an earlier round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Fixed,
+    StillOpen,
+    /// It was wrong, or the approved plan no longer asks for it.
+    Invalid,
+}
+
+impl Disposition {
+    pub fn label(self) -> &'static str {
+        match self {
+            Disposition::Fixed => "fixed",
+            Disposition::StillOpen => "still open",
+            Disposition::Invalid => "invalid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Earlier {
+    /// The id the runtime gave it, such as `F-3`.
+    pub id: String,
+    pub disposition: Disposition,
+    pub evidence: String,
+}
+
+/// An independent look at a tested commit, against every acceptance criterion
+/// of the plan and the evidence the runtime recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audit {
+    /// Exactly the subject the runtime gave: the commit and a digest of the
+    /// evidence that was shown.
+    pub subject: String,
+    pub verdict: Verdict,
+    pub coverage: Vec<Covered>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub prior_findings: Vec<Earlier>,
+    /// What the auditor could not check.
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    /// What the auditor really read and compared.
+    #[serde(default)]
+    pub verification: String,
+}
+
+impl Audit {
+    /// Approved, and nothing in it contradicts that.
+    pub fn passes(&self) -> bool {
+        self.verdict == Verdict::Approved && self.blocking().next().is_none()
+    }
+
+    /// Everything in it that stands in the way, as lines for people.
+    pub fn blocking(&self) -> impl Iterator<Item = String> + '_ {
+        let findings = self.findings.iter().filter(|f| f.severity.blocks()).map(Finding::render);
+        let gaps = self.coverage.iter().filter(|c| c.status.blocks()).map(Covered::render);
+        let open = self.prior_findings.iter().filter(|e| e.disposition == Disposition::StillOpen).map(Earlier::render);
+        findings.chain(gaps).chain(open)
+    }
+
+    /// Equal for two audits that ask for the same things.
+    pub fn fingerprint(&self) -> String {
+        let mut lines: Vec<String> = self
+            .findings
+            .iter()
+            .filter(|f| f.severity.blocks())
+            .map(|f| format!("{}|{}", f.path.as_deref().unwrap_or_default(), f.summary.trim().to_lowercase()))
+            .chain(
+                self.coverage.iter().filter(|c| c.status.blocks()).map(|c| format!("{}|{:?}", c.criterion, c.status)),
+            )
+            .chain(
+                self.prior_findings
+                    .iter()
+                    .filter(|e| e.disposition == Disposition::StillOpen)
+                    .map(|e| format!("{}|open", e.id)),
+            )
+            .collect();
+        lines.sort();
+        super::hash(&lines.join("\n"))
+    }
+
+    /// What only a person or a real environment can still show, and what the
+    /// auditor declared moot: the owner should see both, because neither was
+    /// shown to work.
+    pub fn not_verified(&self) -> Vec<String> {
+        let unshown =
+            self.coverage.iter().filter(|c| matches!(c.status, Coverage::ExternalPending | Coverage::NotApplicable));
+        let unshown = unshown.map(|c| match c.status {
+            Coverage::NotApplicable => format!("{} (not applicable): {}", c.criterion, c.evidence.trim()),
+            _ => format!("{}: {}", c.criterion, c.evidence.trim()),
+        });
+        unshown.chain(self.limitations.clone()).collect()
+    }
+}
+
+/// `AC-1` for the first acceptance criterion, and so on.
+pub fn criterion_id(index: usize) -> String {
+    format!("AC-{}", index + 1)
+}
+
 /// What an agent submits with `report_result`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -151,6 +303,7 @@ pub enum Report {
     Work(Work),
     /// Title and text of the pull request.
     PrText(PrText),
+    Audit(Audit),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +343,7 @@ impl Report {
             Report::Research(_) => "research",
             Report::Work(_) => "work",
             Report::PrText(_) => "pr_text",
+            Report::Audit(_) => "audit",
         }
     }
 
@@ -207,6 +361,9 @@ impl Report {
                 r#"{"kind": "research", "summary": "", "findings": [""], "sources": [""], "alternatives": [""], "uncertainty": [""], "recommendation": ""}"#
             }
             "pr_text" => r#"{"kind": "pr_text", "title": "", "body": ""}"#,
+            "audit" => {
+                r#"{"kind": "audit", "subject": "", "verdict": "approved or changes_requested", "coverage": [{"criterion": "AC-1", "status": "verified, gap, not_run, external_pending or not_applicable", "evidence": "", "checks": []}], "findings": [{"severity": "blocker, major, minor or suggestion", "summary": "", "evidence": "", "path": "", "line": 1, "suggested_fix": ""}], "prior_findings": [], "limitations": [""], "verification": ""}"#
+            }
             _ => r#"{"kind": "work", "summary": "", "known_issues": []}"#,
         }
     }
@@ -247,15 +404,7 @@ impl Report {
             Report::Review(r) => {
                 needed("reviewed", &r.reviewed)?;
                 limit("verification", &r.verification)?;
-                if r.findings.len() > MAX_ITEMS {
-                    return Err(format!("at most {MAX_ITEMS} findings"));
-                }
-                for f in &r.findings {
-                    needed("findings.summary", &f.summary)?;
-                    needed("findings.evidence", &f.evidence)?;
-                    limit("findings.suggested_fix", f.suggested_fix.as_deref().unwrap_or_default())?;
-                    limit("findings.path", f.path.as_deref().unwrap_or_default())?;
-                }
+                findings(&r.findings)?;
                 let blocking = r.findings.iter().any(|f| f.severity.blocks());
                 if r.verdict == Verdict::ChangesRequested && !blocking {
                     return Err("changes_requested needs at least one finding of severity major or blocker; \
@@ -284,6 +433,41 @@ impl Report {
                 needed("summary", &w.summary)?;
                 items("known_issues", &w.known_issues)
             }
+            Report::Audit(a) => {
+                needed("subject", &a.subject)?;
+                limit("verification", &a.verification)?;
+                findings(&a.findings)?;
+                items("limitations", &a.limitations)?;
+                if a.coverage.is_empty() {
+                    return Err("coverage must name every acceptance criterion of the plan".into());
+                }
+                if a.coverage.len() > MAX_ITEMS || a.prior_findings.len() > 2 * MAX_ITEMS {
+                    return Err(format!("at most {MAX_ITEMS} criteria and {} earlier findings", 2 * MAX_ITEMS));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for c in &a.coverage {
+                    needed("coverage.criterion", &c.criterion)?;
+                    needed("coverage.evidence", &c.evidence)?;
+                    items("coverage.checks", &c.checks)?;
+                    if !seen.insert(c.criterion.trim()) {
+                        return Err(format!("{} is covered twice", c.criterion.trim()));
+                    }
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for e in &a.prior_findings {
+                    needed("prior_findings.id", &e.id)?;
+                    needed("prior_findings.evidence", &e.evidence)?;
+                    if !seen.insert(e.id.trim()) {
+                        return Err(format!("{} has two dispositions", e.id.trim()));
+                    }
+                }
+                if a.verdict == Verdict::ChangesRequested && a.blocking().next().is_none() {
+                    return Err("changes_requested needs a finding of severity major or blocker, a criterion with \
+                                status gap or not_run, or an earlier finding that is still_open; otherwise approve"
+                        .into());
+                }
+                Ok(())
+            }
             Report::PrText(t) => {
                 needed("title", &t.title)?;
                 needed("body", &t.body)?;
@@ -297,6 +481,19 @@ impl Report {
             }
         }
     }
+}
+
+fn findings(list: &[Finding]) -> Result<(), String> {
+    if list.len() > MAX_ITEMS {
+        return Err(format!("at most {MAX_ITEMS} findings"));
+    }
+    for f in list {
+        needed("findings.summary", &f.summary)?;
+        needed("findings.evidence", &f.evidence)?;
+        limit("findings.suggested_fix", f.suggested_fix.as_deref().unwrap_or_default())?;
+        limit("findings.path", f.path.as_deref().unwrap_or_default())?;
+    }
+    Ok(())
 }
 
 fn limit(name: &str, text: &str) -> Result<(), String> {
@@ -371,6 +568,35 @@ impl Review {
         let verdict = if self.passes() { "No blocking findings" } else { "Changes requested" };
         let mut out = format!("{verdict}, reviewed {}.", clip(&self.reviewed, 12));
         section(&mut out, "Findings", &self.findings.iter().map(Finding::render).collect::<Vec<_>>());
+        if !self.verification.trim().is_empty() {
+            let _ = write!(out, "\n\nChecked: {}", self.verification.trim());
+        }
+        out
+    }
+}
+
+impl Covered {
+    pub fn render(&self) -> String {
+        let checks =
+            if self.checks.is_empty() { String::new() } else { format!(" (checks: {})", self.checks.join(", ")) };
+        format!("{} {}: {}{checks}", self.criterion.trim(), self.status.label(), self.evidence.trim())
+    }
+}
+
+impl Earlier {
+    pub fn render(&self) -> String {
+        format!("{} {}: {}", self.id.trim(), self.disposition.label(), self.evidence.trim())
+    }
+}
+
+impl Audit {
+    pub fn render(&self) -> String {
+        let verdict = if self.passes() { "Audit passed" } else { "The audit found problems" };
+        let mut out = format!("{verdict}, audited {}.", clip(&self.subject, 12));
+        section(&mut out, "Criteria", &self.coverage.iter().map(Covered::render).collect::<Vec<_>>());
+        section(&mut out, "Findings", &self.findings.iter().map(Finding::render).collect::<Vec<_>>());
+        section(&mut out, "Earlier findings", &self.prior_findings.iter().map(Earlier::render).collect::<Vec<_>>());
+        section(&mut out, "Could not check", &self.limitations);
         if !self.verification.trim().is_empty() {
             let _ = write!(out, "\n\nChecked: {}", self.verification.trim());
         }
@@ -454,12 +680,87 @@ mod tests {
         assert!(parse(research).unwrap().check().unwrap_err().contains("sources"));
     }
 
+    fn audit(verdict: &str, statuses: &[&str], severities: &[&str], earlier: &[&str]) -> Audit {
+        let coverage: Vec<_> = statuses
+            .iter()
+            .enumerate()
+            .map(|(i, s)| json!({ "criterion": criterion_id(i), "status": s, "evidence": "tests/a.rs:3" }))
+            .collect();
+        let findings: Vec<_> =
+            severities.iter().map(|s| json!({ "severity": s, "summary": "Race", "evidence": "src/a.rs:4" })).collect();
+        let prior: Vec<_> = earlier
+            .iter()
+            .enumerate()
+            .map(|(i, d)| json!({ "id": format!("F-{}", i + 1), "disposition": d, "evidence": "src/a.rs:9" }))
+            .collect();
+        let audit = json!({
+            "subject": "abc:1", "verdict": verdict, "coverage": coverage, "findings": findings, "prior_findings": prior,
+        });
+        serde_json::from_value(audit).unwrap()
+    }
+
+    #[test]
+    fn an_audit_passes_only_without_anything_that_blocks() {
+        assert!(
+            audit("approved", &["verified", "external_pending", "not_applicable"], &["minor"], &["fixed"]).passes()
+        );
+        for blocked in [
+            audit("approved", &["verified", "gap"], &[], &[]),
+            audit("approved", &["not_run"], &[], &[]),
+            audit("approved", &["verified"], &["major"], &[]),
+            audit("approved", &["verified"], &[], &["fixed", "still_open"]),
+            audit("changes_requested", &["gap"], &[], &[]),
+        ] {
+            assert!(!blocked.passes(), "{blocked:?}");
+            assert!(blocked.blocking().next().is_some());
+        }
+        let pending = audit("approved", &["verified", "external_pending", "not_applicable"], &[], &[]);
+        assert_eq!(pending.not_verified(), ["AC-2: tests/a.rs:3", "AC-3 (not applicable): tests/a.rs:3"]);
+    }
+
+    #[test]
+    fn an_audit_has_to_be_complete_and_consistent() {
+        let check = |a: Audit| Report::Audit(a).check();
+        assert!(check(audit("approved", &["verified"], &[], &[])).is_ok());
+        let unfounded = check(audit("changes_requested", &["verified", "external_pending"], &["minor"], &[]));
+        assert!(unfounded.unwrap_err().contains("otherwise approve"));
+        assert!(check(audit("approved", &[], &[], &[])).unwrap_err().contains("every acceptance criterion"));
+        let mut twice = audit("approved", &["verified", "verified"], &[], &[]);
+        twice.coverage[1].criterion = " AC-1".into();
+        assert!(check(twice).unwrap_err().contains("covered twice"));
+        let mut twice = audit("approved", &["verified"], &[], &["fixed", "fixed"]);
+        twice.prior_findings[1].id = "F-1".into();
+        assert!(check(twice).unwrap_err().contains("two dispositions"));
+        let mut bare = audit("approved", &["verified"], &[], &[]);
+        bare.coverage[0].evidence = " ".into();
+        assert!(check(bare).unwrap_err().contains("coverage.evidence"));
+        let claim =
+            json!({ "kind": "audit", "subject": "a", "verdict": "approved", "coverage": [], "tests_passed": true });
+        assert!(serde_json::from_value::<Report>(claim).is_err(), "a claim nobody checks is refused");
+        let exit = json!({ "criterion": "AC-1", "status": "verified", "evidence": "e", "exit_code": 0 });
+        let forged = json!({ "kind": "audit", "subject": "a", "verdict": "approved", "coverage": [exit] });
+        assert!(serde_json::from_value::<Report>(forged).is_err(), "an agent cannot hand in an exit code");
+    }
+
+    #[test]
+    fn the_same_audit_has_the_same_fingerprint() {
+        let one = audit("changes_requested", &["gap", "verified"], &["major"], &["still_open"]);
+        let mut other = one.clone();
+        other.coverage[0].evidence = "said differently".into();
+        other.verification = "more".into();
+        assert_eq!(one.fingerprint(), other.fingerprint());
+        other.coverage[1].status = Coverage::NotRun;
+        assert_ne!(one.fingerprint(), other.fingerprint());
+    }
+
     #[test]
     fn the_examples_have_the_right_shape() {
-        for kind in ["plan", "review", "research", "pr_text", "work"] {
+        for kind in ["plan", "review", "research", "pr_text", "work", "audit"] {
             let example = Report::example(kind)
                 .replace("approved or changes_requested", "approved")
-                .replace("blocker, major, minor or suggestion", "major");
+                .replace("blocker, major, minor or suggestion", "major")
+                .replace("verified, gap, not_run, external_pending or not_applicable", "verified")
+                .replace("fixed, still_open or invalid", "fixed");
             let report: Report = serde_json::from_str(&example).expect(kind);
             assert_eq!(report.kind(), kind);
         }

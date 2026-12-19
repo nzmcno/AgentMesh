@@ -166,7 +166,9 @@ pub fn definitions() -> Value {
     let list = |about: &str| json!({ "type": "array", "items": { "type": "string" }, "description": about });
     let names = |all: Vec<&str>| json!({ "type": "string", "enum": all });
     let agents: Vec<&str> = Agent::ALL.iter().map(|a| a.as_str()).collect();
-    let roles: Vec<&str> = Role::ALL.iter().filter(|r| **r != Role::Lead).map(|r| r.as_str()).collect();
+    // The lead and the auditor are chosen by the runtime.
+    let roles: Vec<&str> =
+        Role::ALL.iter().filter(|r| !matches!(r, Role::Lead | Role::QualityAuditor)).map(|r| r.as_str()).collect();
     let tool = |name: &str, about: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name, "description": about,
@@ -184,6 +186,25 @@ pub fn definitions() -> Value {
             "suggested_fix": { "type": "string" },
         },
         "required": ["severity", "summary", "evidence"],
+    });
+    let covered = json!({
+        "type": "object",
+        "properties": {
+            "criterion": text("AC-1 for the first acceptance criterion of the plan, and so on."),
+            "status": names(vec!["verified", "gap", "not_run", "external_pending", "not_applicable"]),
+            "evidence": text("What shows it, or what is missing."),
+            "checks": list("Required checks that passed on this commit and show it."),
+        },
+        "required": ["criterion", "status", "evidence"],
+    });
+    let earlier = json!({
+        "type": "object",
+        "properties": {
+            "id": text("The id the runtime gave the finding, such as F-3."),
+            "disposition": names(vec!["fixed", "still_open", "invalid"]),
+            "evidence": { "type": "string" },
+        },
+        "required": ["id", "disposition", "evidence"],
     });
     let assignment = json!({
         "type": "object",
@@ -230,9 +251,10 @@ pub fn definitions() -> Value {
              rollback, dissent, assignments. \
              review: reviewed, verdict, findings, verification. \
              research: summary, findings (strings), sources, alternatives, uncertainty, recommendation. \
-             work: summary, known_issues. pr_text: title, body.",
+             work: summary, known_issues. pr_text: title, body. \
+             audit: subject, verdict, coverage, findings, prior_findings, limitations, verification.",
             json!({
-                "kind": names(vec!["plan", "review", "research", "work", "pr_text"]),
+                "kind": names(vec!["plan", "review", "research", "work", "pr_text", "audit"]),
                 "problem": { "type": "string" }, "design": { "type": "string" },
                 "acceptance_criteria": list("Needed for a plan."),
                 "assumptions": list("plan"), "affected_files": list("plan"), "alternatives": list("plan, research"),
@@ -243,9 +265,19 @@ pub fn definitions() -> Value {
                 "verdict": names(vec!["approved", "changes_requested"]),
                 "findings": {
                     "type": "array", "items": { "anyOf": [finding, { "type": "string" }] },
-                    "description": "Objects for a review, strings for research.",
+                    "description": "Objects for a review or an audit, strings for research.",
                 },
-                "verification": text("review: what you really read and ran"),
+                "verification": text("review, audit: what you really read and ran"),
+                "subject": text("audit: exactly the subject you were given"),
+                "coverage": {
+                    "type": "array", "items": covered,
+                    "description": "audit: every acceptance criterion of the plan, once",
+                },
+                "prior_findings": {
+                    "type": "array", "items": earlier,
+                    "description": "audit: every earlier finding that you were given with an id",
+                },
+                "limitations": list("audit: what you could not check"),
                 "summary": text("research, work"), "sources": list("research"), "uncertainty": list("research"),
                 "recommendation": text("research"), "known_issues": list("work"),
                 "title": text("pr_text"), "body": text("pr_text"),
