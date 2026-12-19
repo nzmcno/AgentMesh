@@ -148,7 +148,7 @@ fn a_folder_that_others_may_open_is_refused_and_left_as_it_is() {
 
 #[test]
 fn the_service_is_ready_quickly_and_adds_little_delay() {
-    let mut mesh = Mesh::with(Setup { orchestration: "max_job_turns = 500", ..Setup::default() }, |_| {});
+    let mut mesh = Mesh::alone(Setup { orchestration: "max_job_turns = 500", ..Setup::default() });
     mesh.stop();
     let started = Instant::now();
     mesh.launch();

@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CHAT: i64 = -1_001_234_567_890;
@@ -319,6 +319,17 @@ pub struct Mesh {
     pub dir: tempfile::TempDir,
     pub telegram: Telegram,
     pub process: Option<Child>,
+    /// Last, so that it ends after the service.
+    _turn: Turn,
+}
+
+/// A test that measures time runs alone. Otherwise it measures the tests
+/// beside it, on a small machine of a CI more than the service.
+static MEASURING: RwLock<()> = RwLock::new(());
+
+enum Turn {
+    Shared(RwLockReadGuard<'static, ()>),
+    Alone(RwLockWriteGuard<'static, ()>),
 }
 
 pub struct Setup {
@@ -350,10 +361,21 @@ impl Mesh {
     }
 
     pub fn with(setup: Setup, prepare: impl FnOnce(&Self)) -> Self {
+        let turn = Turn::Shared(MEASURING.read().unwrap_or_else(PoisonError::into_inner));
+        Self::build(setup, prepare, turn)
+    }
+
+    /// For a test that measures time: no other service runs meanwhile.
+    pub fn alone(setup: Setup) -> Self {
+        let turn = Turn::Alone(MEASURING.write().unwrap_or_else(PoisonError::into_inner));
+        Self::build(setup, |_| {}, turn)
+    }
+
+    fn build(setup: Setup, prepare: impl FnOnce(&Self), turn: Turn) -> Self {
         let telegram = Telegram::start();
         // Short, because of the limit for socket names.
         let dir = tempfile::Builder::new().prefix("cm").tempdir_in("/tmp").unwrap();
-        let mut this = Self { dir, telegram, process: None };
+        let mut this = Self { dir, telegram, process: None, _turn: turn };
         let root = this.dir.path().canonicalize().unwrap();
 
         let project = root.join("demo");
