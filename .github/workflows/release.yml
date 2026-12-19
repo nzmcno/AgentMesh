@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths: &packaging
       - .github/workflows/release.yml
+      - scripts/ci-test.sh
       - scripts/install.sh
       - scripts/package.sh
       - rust-toolchain.toml
@@ -40,7 +41,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: scripts/ci-test.sh --target ${{ matrix.target }}
       - run: scripts/package.sh ${{ matrix.target }}
       - name: Install what was packed
         env:
