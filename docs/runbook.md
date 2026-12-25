@@ -125,7 +125,9 @@ Use a test repository with branch protection and a small CI. Go through this onc
 |---|---|
 | *no agent can lead this job* | `/agents` shows why. Sign in on the host, or wait for the limit, then `/retry` |
 | *It left unfinished changes on …*, with three buttons | An agent was interrupted while it wrote. Go on from there, or discard what it left |
-| *still not right after 3 rounds of repairs*, or *the same problem came back* | Read `/tests` and `/review`, write what should be done, then `/retry` for one more round |
+| *still not right after 3 rounds of repairs*, or *the same problem came back* | Read `/tests`, `/review` and in a supervised job `/audit` and `/findings`, write what should be done, then `/retry` for one more round. A blocking audit cannot be accepted: if the plan asks for the wrong thing, tell the lead, which can go back to the plan |
+| *no agent can audit this* | `/agents` shows why. Sign in on the host, or wait for the limit, then `/retry` |
+| *Only Codex could audit this, and Codex wrote part of it* | Accept the audit, or `🔁 Another round` to ask again once another agent can work |
 | *it has used its 60 agent turns* | `/retry` gives it 30 more |
 | *you did not answer in time* | `/retry` asks again. An approval also ends after `approval_hours` if it was not used until then. A question of the lead goes back to it, and it decides as far as it may |
 | something about GitHub, such as a conflict or a rule | Solve it on GitHub, then `/retry` |
@@ -154,7 +156,12 @@ you have not pushed are not part of a job, and without a connection a new job ca
 ## Checks
 
 A check may be a script of the project, such as `argv = ["./scripts/test.sh"]`. The path counts from the top folder of
-the commit that is checked. `check_sandbox` cannot be such a script, because agents could change it.
+the commit that is checked. `check_sandbox` cannot be such a script, because agents could change it. A job may change
+the script it is checked with, so such a change, and any change in `.github/`, is pointed out in the question about the
+push. Look at it in `/diff` before you approve.
+
+A run counts only for the command that is configured now. If you change `argv` or `check_sandbox` and restart, open
+jobs run their checks again.
 
 Each run gets a new folder with exactly the commit, and the folder is deleted afterwards; the output stays in
 `artifact_dir`. So everything is built from scratch. On a small computer, two variables in `check_env_pass` save time if

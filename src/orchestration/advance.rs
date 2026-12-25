@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 
 use super::{Effect, Engine, actions::Action};
-use crate::domain::evidence::{Plan, Review};
+use crate::domain::evidence::{Audit, Plan, Review};
 use crate::domain::workflow::{self, Checked, Facts, Next, Reviewed, Stopped};
 use crate::domain::{Access, Agent, Completion, Gate, JobState, Mode, Outcome, Role, Stage, TaskId, TaskState, short};
 use crate::storage::jobs::{self, Job};
@@ -16,16 +16,25 @@ use crate::verification::checks;
 const COUNCIL: usize = 3;
 
 /// A task of the fixed course of a job.
-struct Draft<'d> {
-    key: &'d str,
-    role: Role,
-    agent: Agent,
-    access: Access,
-    stage: Stage,
-    revision: &'d str,
-    instructions: &'d str,
-    needs: &'d [TaskId],
+pub(super) struct Draft<'d> {
+    pub key: &'d str,
+    pub role: Role,
+    pub agent: Agent,
+    pub access: Access,
+    pub stage: Stage,
+    pub revision: &'d str,
+    pub instructions: &'d str,
+    pub needs: &'d [TaskId],
 }
+
+/// What the lead and the plan reviewer are told in a supervised job.
+const SUPERVISED_PLAN: &str = "An independent auditor will check every acceptance criterion by its number (AC-1, \
+                               AC-2, …) against the finished change and the recorded checks. Make each one specific \
+                               and checkable, name behaviour that has to stay as it is, and say which ones only the \
+                               owner or a real environment can confirm.";
+const SUPERVISED_PLAN_REVIEW: &str = "Each acceptance criterion will be audited by its number: name criteria that \
+                                      cannot be checked, behaviour the plan forgets to keep, and missing negative \
+                                      tests.";
 
 impl Engine<'_> {
     /// Take every step that the evidence allows. Does nothing while the work of
@@ -70,7 +79,7 @@ impl Engine<'_> {
     }
 
     /// Work of the fixed course that is not over yet.
-    fn is_busy(&self, job: &Job) -> Result<bool> {
+    pub(super) fn is_busy(&self, job: &Job) -> Result<bool> {
         let of_course = |t: &Task| t.origin == Origin::Workflow || t.access == Access::Write;
         Ok(tasks::open(self.c, job.id)?.iter().any(of_course) || !self.course_actions(job)?.is_empty())
     }
@@ -107,6 +116,7 @@ impl Engine<'_> {
                 && !tasks::has_gap(self.c, job.id, &job.round())?,
             code_review: head.map_or(Ok(Reviewed::Missing), |sha| self.reviewed(job, records::CODE_REVIEW, sha))?,
             checks: head.map_or(Ok(Checked::Missing), |sha| self.checked(job, sha))?,
+            audit: self.audited(job)?,
             // It was for this commit, which is there now.
             push_approved: shown || !security.require_push_approval || self.is_approved(job, Gate::PushPr)?,
             pr_open: shown,
@@ -144,8 +154,11 @@ impl Engine<'_> {
 
     fn checked(&self, job: &Job, sha: &str) -> Result<Checked> {
         let runs = records::checks_for(self.c, job.id, sha)?;
-        let required = self.project(job).map_or(&[][..], |p| &p.required_checks);
-        let result = |name: &String| runs.iter().find(|r| r.name == *name).map(|r| r.result.as_str());
+        let project = self.project(job);
+        let required = project.map_or(&[][..], |p| &p.required_checks);
+        // A run of another command than the configured one is run again.
+        let current = |r: &&records::CheckRun| project.is_some_and(|p| checks::is_current(p, r));
+        let result = |name: &String| runs.iter().filter(current).find(|r| r.name == *name).map(|r| r.result.as_str());
         // A check that could not be started says nothing about the change.
         if runs.is_empty() || required.iter().any(|name| matches!(result(name), None | Some("error"))) {
             return Ok(Checked::Missing);
@@ -205,8 +218,19 @@ impl Engine<'_> {
     }
 
     /// What stands in the way of the current commit, and a mark by which the
-    /// same trouble is recognised.
+    /// same trouble is recognised. In a supervised job the open findings are
+    /// added with their ids, so that the writer and the next audit speak of the
+    /// same thing.
     fn problem(&self, job: &Job) -> Result<(String, String)> {
+        let (text, fingerprint) = self.problem_itself(job)?;
+        let open = self.open_findings(job)?;
+        if open.is_empty() {
+            return Ok((text, fingerprint));
+        }
+        Ok((format!("{text}\n\nOpen findings, by the ids of the runtime:\n{}", open.join("\n")), fingerprint))
+    }
+
+    fn problem_itself(&self, job: &Job) -> Result<(String, String)> {
         let sha = job.head_sha.as_deref().unwrap_or_default();
         if job.ci.as_deref() == Some("failed")
             && let Some(ci) = records::latest(self.c, job.id, records::CI, Some(sha))?
@@ -221,6 +245,18 @@ impl Engine<'_> {
         if let Some(review) = reviews.iter().rev().find(blocking) {
             let parsed: Review = review.parse()?;
             return Ok((parsed.render(), parsed.fingerprint()));
+        }
+        if self.audited(job)? == Reviewed::Blocking
+            && let Some(subject) = self.quality_subject(job)?
+        {
+            let audits = records::artifacts(self.c, job.id, records::QUALITY_AUDIT)?;
+            let blocking = |a: &&Artifact| a.subject == subject && a.parse::<Audit>().is_ok_and(|r| !r.passes());
+            if let Some(audit) = audits.iter().rev().find(blocking) {
+                let parsed: Audit = audit.parse()?;
+                let ledger = self.ledger(job)?;
+                let earlier = |id: &str| ledger.iter().find(|e| e.id == id).map(|e| e.finding.clone());
+                return Ok((parsed.render(), parsed.fingerprint(earlier)));
+            }
         }
         let runs = records::checks_for(self.c, job.id, sha)?;
         let required = self.project(job).map_or(&[][..], |p| &p.required_checks);
@@ -311,6 +347,7 @@ impl Engine<'_> {
                 let sha = job.head_sha.clone().unwrap_or_default();
                 self.intend_once(job, &Action::Checks { sha })
             }
+            Stage::QualityAudit => self.audit_work(job),
             Stage::Pr => {
                 if self.wants_pr_text(job)? {
                     return Ok(());
@@ -328,7 +365,7 @@ impl Engine<'_> {
     }
 
     /// A task that came to nothing is done again under the same key.
-    fn assign(&self, job: &Job, draft: &Draft<'_>) -> Result<Task> {
+    pub(super) fn assign(&self, job: &Job, draft: &Draft<'_>) -> Result<Task> {
         let new = NewTask {
             job: job.id,
             parent: None,
@@ -416,6 +453,10 @@ impl Engine<'_> {
                  finding is wrong. Hand in the complete plan, not only what changed."
             }
         };
+        let instructions = match job.mode {
+            Mode::Supervised => format!("{instructions} {SUPERVISED_PLAN}"),
+            _ => instructions.to_owned(),
+        };
         let n = tasks::count_keys(self.c, job.id, &format!("{round}lead:"))?;
         self.assign(
             job,
@@ -426,7 +467,7 @@ impl Engine<'_> {
                 access: Access::ReadOnly,
                 stage: Stage::Plan,
                 revision: &revision,
-                instructions,
+                instructions: &instructions,
                 needs: &needs,
             },
         )?;
@@ -486,11 +527,13 @@ impl Engine<'_> {
             ""
         };
         self.say(job, &format!("{} reviews {name}.{weak}", agent.label()))?;
+        let supervised = format!("Review the plan above against the code. {SUPERVISED_PLAN_REVIEW}");
         let instructions = match (is_plan, job.mode) {
             (true, Mode::Research) => {
                 "Review the report above: are the claims backed by the sources, is something important missing, is the \
                  recommendation sound?"
             }
+            (true, Mode::Supervised) => supervised.as_str(),
             (true, _) => "Review the plan above against the code.",
             (false, _) => {
                 "Review the change of this job as it is in the current commit, against the plan above. If there are \

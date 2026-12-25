@@ -298,7 +298,8 @@ impl Engine<'_> {
     ) -> Result<()> {
         let project = project.filter(|p| *p != NO_PROJECT);
         let settings = project.and_then(|p| self.cfg().projects.get(p));
-        let mode = mode.unwrap_or(self.cfg().orchestration.default_mode);
+        let usual = settings.and_then(|p| p.default_mode).unwrap_or(self.cfg().orchestration.default_mode);
+        let mode = mode.unwrap_or(usual);
         let mode = if settings.is_none() { Mode::Research } else { mode };
         let completion = settings.filter(|_| mode != Mode::Research).map_or(Completion::LocalOnly, |p| p.completion);
         let job = jobs::create(
@@ -637,6 +638,8 @@ impl Engine<'_> {
             "diff" => self.diff_text(job)?,
             "tests" => self.tests_text(job)?,
             "review" => self.review_text(job)?,
+            "audit" => self.audit_text(job)?,
+            "findings" => self.findings_text(job)?,
             "approve" => decide(self, job.id, YES)?,
             "reject" => decide(self, job.id, NO)?,
             "ask" => {
@@ -741,7 +744,9 @@ impl Engine<'_> {
         if job.turns >= job.turn_limit {
             job.turn_limit = job.turns + (o.max_job_turns / 2).max(5);
         }
-        job.repairs = job.repairs.min((o.max_repair_rounds - 1).max(0));
+        // Below zero if no repair is allowed at all, so that one round follows:
+        // a blocking audit cannot be accepted, and the job must not stay stuck.
+        job.repairs = job.repairs.min(o.max_repair_rounds - 1);
         job.plan_rounds = job.plan_rounds.min(o.max_plan_rounds - 1);
         tasks::forget_attempts(self.c, job.id)?;
         self.unblock(job);
@@ -777,15 +782,19 @@ impl Engine<'_> {
         self.save(job)?;
         self.wake_all(job)?;
         // A review by the author's own agent is asked for again, perhaps from
-        // somebody else this time.
+        // somebody else this time, unless one is already under way.
         let facts = self.facts(job)?;
         let weak = crate::domain::workflow::Reviewed::WeakPass;
+        if self.is_busy(job)? {
+            return self.advance(job);
+        }
         match job.stage {
             Stage::PlanReview if facts.plan_review == weak => self.review_work(job, &job.plan_subject()),
             Stage::CodeReview if facts.code_review == weak => {
                 let sha = job.head_sha.clone().unwrap_or_default();
                 self.review_work(job, &sha)
             }
+            Stage::QualityAudit if facts.audit == weak => self.audit_work(job),
             _ => self.advance(job),
         }
     }
@@ -816,7 +825,7 @@ impl Engine<'_> {
 
     fn change_mode(&mut self, job: &mut Job, args: &str) -> Result<String> {
         let Some(mode) = Mode::parse(&args.to_lowercase()) else {
-            return Ok(format!("The mode is {}. Others: quick, full, council, research.", job.mode));
+            return Ok(format!("The mode is {}. Others: quick, full, council, research, supervised.", job.mode));
         };
         if job.state.is_final() || job.work_round > 0 {
             return Ok("The mode can only be changed before anything is implemented.".into());
@@ -1034,7 +1043,7 @@ fn is_general(name: &str) -> bool {
 }
 
 fn is_for_job(name: &str) -> bool {
-    let all = "plan diff tests review approve reject ask lead mode pause resume cancel retry close";
+    let all = "plan diff tests review audit findings approve reject ask lead mode pause resume cancel retry close";
     all.split(' ').any(|n| n == name)
 }
 

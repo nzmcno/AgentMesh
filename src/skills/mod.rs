@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::domain::{Role, Stage, hash};
 
-const BUILT_IN: [&str; 9] = [
+const BUILT_IN: [&str; 10] = [
     include_str!("../../skills/plan/SKILL.md"),
     include_str!("../../skills/plan-review/SKILL.md"),
     include_str!("../../skills/implement/SKILL.md"),
@@ -22,6 +22,7 @@ const BUILT_IN: [&str; 9] = [
     include_str!("../../skills/pr-prepare/SKILL.md"),
     include_str!("../../skills/merge-check/SKILL.md"),
     include_str!("../../skills/research/SKILL.md"),
+    include_str!("../../skills/quality-audit/SKILL.md"),
 ];
 
 /// A skill goes into a prompt, so it has to be short.
@@ -229,6 +230,7 @@ pub fn for_task(role: Role, stage: Stage) -> Option<&'static str> {
         (Role::Implementer, _) => Some("implement"),
         (Role::CodeReviewer, _) => Some("code-review"),
         (Role::Tester, _) => Some("test"),
+        (Role::QualityAuditor, _) => Some("quality-audit"),
         (Role::Lead | Role::Planner | Role::Advisor, _) => None,
     }
 }

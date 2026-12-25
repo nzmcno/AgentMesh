@@ -31,6 +31,26 @@
     ]
   },
   {
+    "when": "kind audit",
+    "do": [
+      {
+        "tool": {
+          "name": "report_result",
+          "arguments": {
+            "kind": "audit",
+            "subject": "$SUBJECT",
+            "verdict": "approved",
+            "coverage": [
+              { "criterion": "AC-1", "status": "verified", "evidence": "the check greps fix.txt", "checks": ["test"] }
+            ],
+            "verification": "Read the diff and the output of the check."
+          }
+        }
+      },
+      { "say": "Audited." }
+    ]
+  },
+  {
     "when": "kind pr_text",
     "do": [
       {

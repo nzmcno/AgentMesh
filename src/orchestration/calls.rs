@@ -92,6 +92,9 @@ impl Engine<'_> {
         if d.role == Role::Lead {
             return refuse("there is only one lead");
         }
+        if d.role == Role::QualityAuditor {
+            return refuse("the runtime asks for the audit when the commit is reviewed and tested");
+        }
         if !self.is_allowed(job, d.target) || !self.env.health.is_ready(d.target) {
             return Ok(Err(format!("{} cannot work here now: {}", d.target, self.env.health.describe(d.target))));
         }
@@ -243,6 +246,11 @@ impl Engine<'_> {
         {
             return Ok(Err(format!("you were asked to review {:?}, not {:?}", task.revision, review.reviewed)));
         }
+        if let Report::Audit(audit) = report
+            && let Err(why) = self.fits(job, task, audit)?
+        {
+            return Ok(Err(why));
+        }
         tasks::set_report(self.c, task.id, report)?;
         Ok(Ok("Recorded. It counts when your turn ends.".into()))
     }
@@ -377,5 +385,6 @@ pub(super) fn render_report(report: &Report) -> String {
         Report::Work(w) if w.known_issues.is_empty() => w.summary.clone(),
         Report::Work(w) => format!("{}\n\nKnown issues:\n- {}", w.summary, w.known_issues.join("\n- ")),
         Report::PrText(t) => format!("{}\n\n{}", t.title, t.body),
+        Report::Audit(a) => a.render(),
     }
 }

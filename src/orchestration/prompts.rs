@@ -5,7 +5,8 @@ use anyhow::Result;
 use std::fmt::Write;
 
 use super::Engine;
-use crate::domain::evidence::{Plan, Report, Research, Review};
+use crate::domain::evidence::{Audit, Plan, Report, Research, Review};
+use crate::domain::workflow::audit_required;
 use crate::domain::{Access, Completion, Mode, Role, Stage, TaskState, clip, short};
 use crate::storage::jobs::Job;
 use crate::storage::records::{self, Artifact};
@@ -39,7 +40,7 @@ pub struct Prompt {
 pub fn contract(role: Role) -> &'static str {
     match role {
         Role::Lead => LEAD,
-        Role::Critic | Role::PlanReviewer | Role::CodeReviewer => REVIEWER,
+        Role::Critic | Role::PlanReviewer | Role::CodeReviewer | Role::QualityAuditor => REVIEWER,
         Role::Planner | Role::Implementer | Role::Tester | Role::Advisor => WORKER,
     }
 }
@@ -50,12 +51,16 @@ pub fn data(source: &str, text: &str) -> String {
     format!("<data from=\"{source}\">\n{text}\n</data>")
 }
 
+/// Open findings shown to a code reviewer; `/findings` has all of them.
+const EARLIER: usize = 20;
+
 /// An artifact in words.
 pub fn describe(a: &Artifact) -> String {
     let text = match a.kind.as_str() {
         records::PLAN => a.parse::<Plan>().map(|p| p.render()),
         records::RESEARCH => a.parse::<Research>().map(|r| r.render()),
         records::PLAN_REVIEW | records::CODE_REVIEW => a.parse::<Review>().map(|r| r.render()),
+        records::QUALITY_AUDIT => a.parse::<Audit>().map(|r| r.render()),
         _ => Ok(a.body.clone()),
     };
     text.unwrap_or_else(|_| a.body.clone())
@@ -70,6 +75,7 @@ pub fn wanted(job: &Job, task: &Task) -> Option<&'static str> {
         (Role::Lead, Stage::Pr) if task.origin == Origin::Workflow => Some("pr_text"),
         (Role::Planner, _) => Some("plan"),
         (Role::PlanReviewer | Role::CodeReviewer, _) => Some("review"),
+        (Role::QualityAuditor, _) => Some("audit"),
         _ => None,
     }
 }
@@ -110,6 +116,7 @@ impl Engine<'_> {
         if let Some(kind) = wanted(job, task) {
             let exact = match kind {
                 "review" => format!(" and reviewed \"{}\"", task.revision),
+                "audit" => format!(" and subject \"{}\"", task.revision),
                 _ => String::new(),
             };
             let shape = Report::example(kind);
@@ -141,7 +148,14 @@ impl Engine<'_> {
             (_, Completion::PrOnly) => "The job ends with a pull request.",
             (_, Completion::ManualMerge) => "The job ends with a merge that the owner approves.",
         };
-        let _ = write!(out, "\nMode {}. {way}\n\n## What the owner asked for\n\n{}\n", job.mode, job.brief.trim());
+        let audited = if job.mode == Mode::Supervised {
+            " Before that, an independent auditor checks the reviewed and tested commit against every acceptance \
+             criterion of the plan and the recorded evidence."
+        } else {
+            ""
+        };
+        let _ =
+            write!(out, "\nMode {}. {way}{audited}\n\n## What the owner asked for\n\n{}\n", job.mode, job.brief.trim());
         if !matches!(task.role, Role::Lead | Role::Advisor | Role::Tester) {
             return Ok(out);
         }
@@ -194,7 +208,10 @@ impl Engine<'_> {
         let with_plan = matches!(
             (task.role, task.stage),
             (Role::Lead, Stage::Plan | Stage::Repair | Stage::Pr)
-                | (Role::PlanReviewer | Role::Implementer | Role::CodeReviewer | Role::Tester, _)
+                | (
+                    Role::PlanReviewer | Role::Implementer | Role::CodeReviewer | Role::Tester | Role::QualityAuditor,
+                    _
+                )
         ) && (task.role != Role::Lead || task.origin == Origin::Workflow);
         if let Some(plan) = plan.filter(|_| with_plan) {
             add(format!("The current plan, {}", plan.subject), &plan.creator, &describe(&plan));
@@ -213,14 +230,15 @@ impl Engine<'_> {
         {
             add("What has to be repaired".into(), &problem.creator, &problem.body);
         }
-        if task.role == Role::CodeReviewer {
-            // What was found before, so that it can be checked again.
+        // What was found before, so that it can be checked again. A supervised
+        // job has the open findings by their ids instead, further below.
+        if task.role == Role::CodeReviewer && !audit_required(job.mode) {
             let reviews = records::artifacts(self.c, job.id, records::CODE_REVIEW)?;
             if let Some(last) = reviews.last().filter(|r| r.subject != task.revision) {
                 add("Findings about an earlier commit".into(), &last.creator, &describe(last));
             }
         }
-        if matches!(task.role, Role::CodeReviewer | Role::Tester)
+        if matches!(task.role, Role::CodeReviewer | Role::Tester | Role::QualityAuditor)
             || (task.role == Role::Lead && task.stage == Stage::Pr)
         {
             if let Some(commit) = records::latest(self.c, job.id, records::COMMIT, job.head_sha.as_deref())? {
@@ -232,8 +250,33 @@ impl Engine<'_> {
             if let Some(extra) = extra {
                 add("Changed files that the plan does not name".into(), "git", &extra.body);
             }
+            let run = records::latest(self.c, job.id, records::CHECK_FILES, job.head_sha.as_deref())?;
+            if let Some(run) = run {
+                let why = "Changed files that the checks or CI run: a check may pass because of the change itself";
+                add(why.into(), "git", &run.body);
+            }
             for run in records::checks_for(self.c, job.id, job.head_sha.as_deref().unwrap_or_default())? {
-                add(format!("Check {}", run.name), "runtime", &format!("{}\n{}", run.render(), clip(&run.tail, 1_500)));
+                let text = format!("{}{}\n{}", run.render(), self.stale(job, &run), clip(&run.tail, 1_500));
+                add(format!("Check {}", run.name), "runtime", &text);
+            }
+        }
+        if task.role == Role::QualityAuditor {
+            self.audit_material(job, task, &mut add)?;
+        }
+        // A repair can leave a finding as it was. Findings about this very commit
+        // are left out, so that a second reviewer judges it on its own.
+        if task.role == Role::CodeReviewer {
+            let ledger = self.ledger(job)?;
+            let earlier: Vec<String> = ledger
+                .iter()
+                .filter(|e| e.is_open() && e.sha != task.revision)
+                .take(EARLIER)
+                .map(super::quality::Entry::render)
+                .collect();
+            if !earlier.is_empty() {
+                let title = "Findings of earlier rounds that are still open. If this commit still has one, report it \
+                             again with the same path and summary, so that it keeps its id";
+                add(title.into(), "the stored reviews and audits", &earlier.join("\n"));
             }
         }
         Ok(out)

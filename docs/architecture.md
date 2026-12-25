@@ -58,7 +58,7 @@ flowchart TB
 | | Values |
 |---|---|
 | State of a job | creating topic, queued, running, waiting for approval, paused, blocked, cancelling, cancelled, failed, done |
-| Stage | plan, plan review, implement, code review, test, repair, PR, CI, merge, report |
+| Stage | plan, plan review, implement, code review, test, quality audit (only `supervised`), repair, PR, CI, merge, report |
 | Outcome | research complete, local complete, PR ready, merged |
 | Task | One piece of work for one agent: from the workflow, from the owner or from another agent |
 
@@ -96,7 +96,7 @@ rules. A block anywhere else is only text.
 | Folder | Contains |
 |---|---|
 | `src/domain/` | Ids, states, roles, the forms of evidence, the workflow. No input or output |
-| `src/orchestration/` | `owner.rs` what you write, `turns.rs` tasks and turns, `calls.rs` tools, `gates.rs` questions, `advance.rs` the way of a job, `actions.rs` Git and GitHub steps, `prompts.rs`, `views.rs`, `coordinator.rs` the event loop |
+| `src/orchestration/` | `owner.rs` what you write, `turns.rs` tasks and turns, `calls.rs` tools, `gates.rs` questions, `advance.rs` the way of a job, `quality.rs` the audit of a supervised job, `actions.rs` Git and GitHub steps, `prompts.rs`, `views.rs`, `coordinator.rs` the event loop |
 | `src/agents/` | The contract, ACP, Codex, child processes, which agents can be used |
 | `src/sessions/` | Which process belongs to which job and task, limits, secrets for the tools |
 | `src/messaging/` | The tools and their MCP server |
@@ -128,3 +128,4 @@ rules. A block anywhere else is only text.
 | Commands and rendering in `telegram/` | In `orchestration/` | They need the state of the job, and a command is the same from the command line |
 | Independent worktrees for writers at the same time | One writer for each job | It is left out until conflicts are handled well |
 | Windows | Linux and macOS | Process groups and the local socket are Unix |
+| A quality contract inside the plan, and a table of findings | Criteria numbered by their place in the plan, findings numbered by the runtime | [ADR 0002](adr/0002-supervised-workflow.md) |

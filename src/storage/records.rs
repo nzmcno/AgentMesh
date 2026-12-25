@@ -14,6 +14,11 @@ use crate::domain::{ActionId, ActionState, Agent, Gate, GateState, JobId, Stage,
 pub const PLAN: &str = "plan";
 pub const PLAN_REVIEW: &str = "plan_review";
 pub const CODE_REVIEW: &str = "code_review";
+/// The quality audit of a commit and its evidence, in a supervised job.
+pub const QUALITY_AUDIT: &str = "quality_audit";
+/// Files a commit changes that the checks or CI run, so that a check could pass
+/// because of the change itself.
+pub const CHECK_FILES: &str = "check_files";
 pub const RESEARCH: &str = "research";
 pub const COMMIT: &str = "commit";
 /// Files a commit changes although the plan does not name them.
@@ -26,6 +31,8 @@ pub const REPORT: &str = "report";
 
 #[derive(Debug, Clone)]
 pub struct Artifact {
+    /// Tells the order of artifacts of different kinds.
+    pub id: i64,
     pub kind: String,
     pub revision: i64,
     pub subject: String,
@@ -33,6 +40,7 @@ pub struct Artifact {
     pub creator: String,
     pub independent: bool,
     pub body: String,
+    pub created_ms: i64,
 }
 
 impl Artifact {
@@ -79,6 +87,7 @@ pub fn add_artifact(c: &Connection, new: &NewArtifact<'_>) -> Result<i64> {
 
 fn artifact_from(r: &Row<'_>) -> rusqlite::Result<Artifact> {
     Ok(Artifact {
+        id: r.get("id")?,
         kind: r.get("kind")?,
         revision: r.get("revision")?,
         subject: r.get("subject")?,
@@ -86,6 +95,7 @@ fn artifact_from(r: &Row<'_>) -> rusqlite::Result<Artifact> {
         creator: r.get("creator")?,
         independent: r.get("independent")?,
         body: r.get("body")?,
+        created_ms: r.get("created_ms")?,
     })
 }
 
@@ -196,6 +206,15 @@ pub fn is_approved(c: &Connection, job: JobId, gate: Gate, target: &Value) -> Re
                AND (gate NOT IN ('push_pr', 'merge') OR expires_ms > ?4)";
     let hash = hash(&target.to_string());
     Ok(c.query_row(sql, params![job, gate, hash, now_ms()], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// When exactly this was approved, if it was and the approval still holds.
+pub fn approved_ms(c: &Connection, job: JobId, gate: Gate, target: &Value) -> Result<Option<i64>> {
+    if !is_approved(c, job, gate, target)? {
+        return Ok(None);
+    }
+    let sql = "SELECT max(decided_ms) FROM approvals WHERE job = ?1 AND gate = ?2 AND hash = ?3 AND state = 'approved'";
+    Ok(c.query_row(sql, params![job, gate, hash(&target.to_string())], |r| r.get(0))?)
 }
 
 pub fn expired(c: &Connection, now: i64) -> Result<Vec<Approval>> {

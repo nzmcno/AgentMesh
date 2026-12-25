@@ -97,6 +97,72 @@ fn the_text_of_a_pull_request_follows_a_repair() {
 }
 
 #[test]
+fn a_supervised_job_goes_through_findings_without_anybody_copying_them() {
+    let mesh = Mesh::start();
+    let finding = |summary: &str| json!({ "severity": "major", "summary": summary, "evidence": "fix.txt" });
+    let report = |arguments: serde_json::Value| json!({ "tool": { "name": "report_result", "arguments": arguments } });
+    // Codex reviews the plan and finds something the first time.
+    let objection = json!({ "kind": "review", "reviewed": "$REVIEWED", "verdict": "changes_requested",
+                            "findings": [finding("The plan does not say how fix.txt is checked")] });
+    mesh.rules(
+        "codex",
+        json!([
+            { "when": "kind review", "once": true, "do": [report(objection), { "say": "Not yet." }] },
+            { "when": "Repair the problem above.", "do": [
+                { "write": { "path": "fix.txt", "text": "fixed, and checked\n" } }, { "say": "Repaired." },
+            ] },
+        ]),
+    );
+    // OpenCode, which neither writes nor reviews the code, audits; the first audit finds a gap.
+    let gap = json!({ "kind": "audit", "subject": "$SUBJECT", "verdict": "changes_requested",
+                      "coverage": [{ "criterion": "AC-1", "status": "gap", "evidence": "nothing reads fix.txt" }],
+                      "findings": [finding("No check reads fix.txt")], "verification": "Read the diff." });
+    let pass = json!({ "kind": "audit", "subject": "$SUBJECT", "verdict": "approved",
+                       "coverage": [{ "criterion": "AC-1", "status": "verified", "evidence": "grep reads fix.txt",
+                                      "checks": ["test"] }],
+                       "prior_findings": [{ "id": "F-1", "disposition": "fixed", "evidence": "the check greps it" }],
+                       "verification": "Read the diff and the check." });
+    mesh.rules(
+        "opencode",
+        json!([
+            { "when": "kind audit", "once": true, "do": [report(gap), { "say": "A gap." }] },
+            { "when": "kind audit", "do": [report(pass), { "say": "Fine now." }] },
+        ]),
+    );
+
+    let job = mesh.job("/new --supervised Write fix.txt");
+    mesh.post_in(Some(job.thread), "The plan does not say how fix.txt is checked");
+    mesh.answer(job, "Approve plan:v2?", "Approve");
+    mesh.post_in(Some(job.thread), "OpenCode audits commit");
+    mesh.post_in(Some(job.thread), "No check reads fix.txt");
+    let push = mesh.post_in(Some(job.thread), "Push ");
+    assert!(
+        push.text.contains("Quality audit: passed, 1 of 1 criteria verified, by OpenCode (independent)"),
+        "{}",
+        push.text
+    );
+    mesh.press(&push, "Push");
+    mesh.answer(job, "Merge pull request 5", "Approve");
+    let report = mesh.post_in(Some(job.thread), "Merged as").text;
+    assert!(report.contains("not assessed"), "{report}");
+    assert_eq!(mesh.git("github/demo.git", &["show", "main:fix.txt"]), "fixed, and checked");
+
+    // Nobody carried a finding from one agent to the next: the runtime did.
+    let audits = mesh.prompts("opencode");
+    assert_eq!(audits.len(), 2, "one audit per commit");
+    assert!(audits[1].contains("F-1 [major] No check reads fix.txt"), "{}", audits[1]);
+    let claude = mesh.prompts("claude");
+    let objection = "The plan does not say how fix.txt is checked";
+    assert!(claude.iter().any(|p| p.contains("kind plan") && p.contains(objection)), "the lead saw the plan review");
+    let diagnosis = claude.iter().find(|p| p.contains("What has to be repaired")).expect("the lead diagnoses");
+    assert!(diagnosis.contains("F-1 [major] No check reads fix.txt"), "{diagnosis}");
+    let second_review = claude.iter().filter(|p| p.contains("kind review")).nth(1).expect("a second code review");
+    assert!(second_review.contains("Findings of earlier rounds that are still open") && second_review.contains("F-1"));
+    let repair = mesh.prompts("codex").into_iter().find(|p| p.contains("Repair the problem above.")).unwrap();
+    assert!(repair.contains("F-1 [major] No check reads fix.txt"), "{repair}");
+}
+
+#[test]
 fn a_local_project_is_never_pushed() {
     let mesh = Mesh::with(Setup { completion: "local_only", ..Setup::default() }, |_| {});
     let job = mesh.job("Write fix.txt");
